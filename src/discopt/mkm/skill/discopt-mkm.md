@@ -83,7 +83,7 @@ Electrochemistry (faradaic steps; needs model-level `U`, `F`):
 
 Differentiable simulation (Python, for fitting / FIM / profile likelihood):
 `sim = mk.compile_jax(from_spec(spec)[0], reactor, parameters=["Ea_2"])` with a
-`DifferentialReactor`, `CSTR`, `mk.PFR` (molar-flow or concentration basis) or `Batch`;
+`DifferentialReactor`, `CSTR`, `mk.JaxPFR` (concentration or molar-flow basis) or `Batch`;
 `sim.predictor("flow:CO2", W=[...])` is `theta -> array` for `jax.jacfwd` and
 `discopt.mkm.jax_sim.fit_least_squares` / `fisher_information` / `profile_likelihood`.
 NaN means a solve failed. No lateral interactions, coverage-dependent H or `equilibrated` steps.

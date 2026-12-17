@@ -42,7 +42,7 @@ from discopt.mkm.spec import ModelSpec, from_spec, from_yaml, to_spec
 from discopt.mkm.symbolic import lumped_rate_expression
 from discopt.mkm.viz import energy_diagram, interactive_network, network_graph, to_dot
 from discopt.mkm import jax_sim
-from discopt.mkm.jax_sim import PFR, JaxMechanism, JaxSimulation, compile_jax, compile_mechanism
+from discopt.mkm.jax_sim import JaxMechanism, JaxPFR, JaxSimulation, compile_jax, compile_mechanism
 from discopt.mkm.estimate import FitParam, MKMEstimationResult, Observation, fit_kinetics
 from discopt.mkm.model import MicrokineticModel
 from discopt.mkm.pfr import PFRSolution, solve_pfr
@@ -90,7 +90,7 @@ __all__ = [
     "TransientSolution",
     "solve_pfr",
     "PFRSolution",
-    "PFR",
+    "JaxPFR",
     "compile_jax",
     "compile_mechanism",
     "JaxSimulation",

@@ -256,7 +256,8 @@ import jax
 import discopt.mkm as mk
 from discopt.mkm import jax_sim
 
-sim = mk.compile_jax(m, mk.PFR(feed={"CO": 1.0, "O2": 0.5}, P=1.0, inert=1.0, cat_density=0.3),
+sim = mk.compile_jax(m, mk.JaxPFR(feed={"CO": 1.0, "O2": 0.5}, basis="molar_flow", pressure=1.0,
+                                  inert=1.0, cat_density=0.3),
                      parameters=["Ea_2", "Ea_0"])        # or lnA_j, log10A_j, lnkf_j, lnKeq_j
 out = sim(sim.theta0, W=[0.5, 1.0, 2.0])               # {"flow", "mole_fraction", "coverage", ...}
 predict = sim.predictor(["flow:CO2", "flow:CO"], W=[0.5, 1.0, 2.0])
@@ -267,10 +268,17 @@ fit.parameters, fit.standard_errors, fit.confidence_intervals, fit.fim
 prof = jax_sim.profile_likelihood(predict, y_obs, sigma, fit.x, "Ea_2", values)
 ```
 
-- Reactors: `DifferentialReactor` (steady state, TOFs), `CSTR`, `PFR` and `Batch`.
-  `PFR` has a `molar_flow` basis (molar flows along catalyst amount `W`, partial
-  pressures `P * F_i / sum F` with variable total moles and an optional inert) and a
-  `concentration` basis (constant velocity, the `solve_pfr` convention).
+- Reactors: `DifferentialReactor` (steady state, TOFs), `CSTR`, `JaxPFR` and `Batch`.
+  `JaxPFR` is for `compile_jax` only (use `solve_pfr` for the NLP); like `solve_pfr`
+  it defaults to `basis="concentration"` (constant velocity) and takes
+  `basis="molar_flow"` with a total `pressure` (molar flows along `W`, partial
+  pressures `pressure * F_i / sum F` with variable total moles, optional inert).
+  A `CSTR` with `basis="molar_flow"` is honoured too.
+- Reactor settings are read once, when `compile_jax` is called.
+- `fit_least_squares` treats `sigma` as known (`absolute_sigma=True`: covariance
+  `FIM^-1`, normal-quantile intervals); pass `absolute_sigma=False` to scale by the
+  residual variance (Student t). `profile_likelihood` measures `delta` from the
+  best fit, not from the best grid point.
 - `compile_mechanism(m)` exposes the pieces: `rates(lnkf, theta, activities)` and
   `steady_state(lnkf, activities, guess)`.
 - The surface pseudo-steady state is a damped Newton solve in log coverages with

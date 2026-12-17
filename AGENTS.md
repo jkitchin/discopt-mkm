@@ -87,7 +87,7 @@ Electrochemistry (specs with faradaic steps; set model-level `U`, `F`):
 
 Differentiable simulation (Python only, for fitting / FIM / profile likelihood): build the model
 with `from_spec`, then `sim = mk.compile_jax(m, reactor, parameters=["Ea_2", "lnA_0"])` with a
-`DifferentialReactor`, `CSTR`, `mk.PFR` (molar-flow or concentration basis) or `Batch`;
+`DifferentialReactor`, `CSTR`, `mk.JaxPFR` (concentration or molar-flow basis) or `Batch`;
 `sim.predictor("flow:CO2", W=[...])` is a `theta -> array` function for `jax.jacfwd` and for
 `discopt.mkm.jax_sim.fit_least_squares` / `fisher_information` / `profile_likelihood`. A failed solve
 returns NaN. Not supported there: lateral interactions, coverage-dependent H, `equilibrated` steps.

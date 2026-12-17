@@ -10,7 +10,8 @@ This module provides that function, written in pure JAX so it composes with
 
     import discopt.mkm as mk
 
-    sim = mk.compile_jax(model, mk.PFR(feed={"CO": 1.0, "O2": 0.5}, P=1.0),
+    sim = mk.compile_jax(model, mk.JaxPFR(feed={"CO": 1.0, "O2": 0.5}, basis="molar_flow",
+                                          pressure=1.0),
                          parameters=["Ea_1", "Ea_2"])
     out = sim(sim.theta0, W=[0.5, 1.0, 2.0])     # dict of arrays
     J = jax.jacfwd(sim.predictor("flow:CO2", W=[0.5, 1.0, 2.0]))(sim.theta0)
@@ -23,7 +24,7 @@ Building blocks
   Newton tape).
 - :func:`compile_jax` -> :class:`JaxSimulation`: a mechanism plus a reactor
   (:class:`~discopt.mkm.DifferentialReactor`, :class:`~discopt.mkm.CSTR`,
-  :class:`PFR`, :class:`~discopt.mkm.Batch`) as one callable
+  :class:`JaxPFR`, :class:`~discopt.mkm.Batch`) as one callable
   ``sim(theta, **design)``.
 - :func:`fit_least_squares`, :func:`fisher_information`,
   :func:`profile_likelihood`: weighted least squares, FIM / covariance and
@@ -57,7 +58,6 @@ from __future__ import annotations
 import functools
 import math
 from dataclasses import dataclass, field
-from functools import partial
 from collections.abc import Callable
 
 import jax
@@ -73,7 +73,7 @@ from discopt.mkm.species import Adsorbate, GasSpecies, Site
 jax.config.update("jax_enable_x64", True)
 
 __all__ = [
-    "PFR",
+    "JaxPFR",
     "JaxMechanism",
     "JaxSimulation",
     "JaxFitResult",
@@ -170,7 +170,7 @@ def _iterate(fun, x0, args, opts: _SolveOpts):
     return x, nr
 
 
-@partial(jax.custom_jvp, nondiff_argnums=(0, 3))
+@functools.partial(jax.custom_jvp, nondiff_argnums=(0, 3))
 def _root(fun, x0, args, opts: _SolveOpts):
     """Solve ``fun(x, args) = 0`` from ``x0``; NaN where it fails to converge.
 
@@ -502,6 +502,20 @@ class _ParameterMap:
             theta0.append(nominal)
         if len(set(self.names)) != len(self.names):
             raise ValueError(f"duplicate parameters: {self.names}")
+        # On one step, lnkf replaces the forward rate constant outright, so it
+        # cannot be combined with Ea/lnA/log10A (which shift it); lnA and log10A
+        # are the same quantity.
+        by_step: dict = {}
+        for kind, j, _ in self.entries:
+            by_step.setdefault(j, set()).add(kind)
+        for j, kinds in by_step.items():
+            fwd = kinds & {"Ea", "lnA", "log10A", "lnkf"}
+            if ("lnkf" in fwd and len(fwd) > 1) or {"lnA", "log10A"} <= fwd:
+                raise ValueError(
+                    f"conflicting parameters on step {j} ({mech.reactions[j].name!r}): {sorted(fwd)}; "
+                    "lnkf sets the forward rate constant outright and lnA/log10A are the same "
+                    "quantity, so use lnkf alone, or Ea with one of lnA/log10A"
+                )
         self.theta0 = jnp.asarray(np.array(theta0, dtype=float))
 
     def _parse(self, p):
@@ -546,50 +560,103 @@ class _ParameterMap:
 # ---------------------------------------------------------------------------
 
 
-@dataclass
-class PFR:
-    """Isothermal, isobaric packed-bed / plug-flow reactor for :func:`compile_jax`.
+@dataclass(frozen=True)
+class JaxPFR:
+    """Isothermal, isobaric plug-flow / packed-bed reactor for :func:`compile_jax` only.
 
-    The surface is at a local pseudo-steady state; the gas evolves along the
-    catalyst amount ``W``.
+    (For an NLP plug-flow solve use :func:`~discopt.mkm.solve_pfr`; the names
+    and the default basis follow it.) The surface is at a local pseudo-steady
+    state; the gas evolves along the axial coordinate ``W`` (catalyst mass, or
+    a length). Outputs are returned at the positions ``W`` passed to the
+    simulation (``solve_pfr``'s ``length`` is the last of them).
 
-    ``basis="molar_flow"`` (default) tracks molar flows ``F_i`` with variable
-    total moles; gas activities are partial pressures ``P * F_i / (sum F + inert)``::
-
-        dF_i/dW = cat_density * sum_j nu_ij r_j
-
-    ``basis="concentration"`` tracks concentrations at constant velocity
-    (the convention of :func:`~discopt.mkm.solve_pfr`, with ``W`` the axial
-    position); activities are the concentrations::
+    ``basis="concentration"`` (default) tracks concentrations at constant
+    superficial velocity; activities are the concentrations::
 
         dC_i/dW = (cat_density / velocity) * sum_j nu_ij r_j
+
+    ``basis="molar_flow"`` tracks molar flows ``F_i`` with variable total
+    moles; activities are partial pressures ``pressure * F_i / (sum F + inert)``::
+
+        dF_i/dW = cat_density * sum_j nu_ij r_j
 
     Parameters
     ----------
     feed : dict
-        Inlet molar flows (``molar_flow``) or concentrations (``concentration``),
+        Inlet concentrations (``concentration``) or molar flows (``molar_flow``),
         ``{gas: value}`` keyed by species objects or names.
-    basis : {"molar_flow", "concentration"}
-    P : float
-        Total pressure (``molar_flow`` basis), in the units of the model's gas activities.
+    basis : {"concentration", "molar_flow"}
+    pressure : float
+        Total pressure (``molar_flow`` basis only, required there), in the
+        units of the model's gas activities.
     inert : float
-        Inert (non-reacting, not in the model) molar flow added to the total (``molar_flow``).
+        Inert (non-reacting, not in the model) molar flow added to the total
+        (``molar_flow`` basis only).
     cat_density : float
         Active sites per unit ``W``.
     velocity : float
-        Superficial velocity (``concentration`` basis).
+        Superficial velocity (``concentration`` basis only).
+
+    The dataclass is frozen: a simulation reads these settings when it is
+    compiled, so build a new reactor (and simulation) to change them.
     """
 
     feed: dict
-    basis: str = "molar_flow"
-    P: float = 1.0
+    basis: str = "concentration"
+    pressure: float | None = None
     inert: float = 0.0
     cat_density: float = 1.0
     velocity: float = 1.0
 
     def __post_init__(self):
         if self.basis not in ("molar_flow", "concentration"):
-            raise ValueError(f"PFR basis must be 'molar_flow' or 'concentration', got {self.basis!r}")
+            raise ValueError(f"JaxPFR basis must be 'concentration' or 'molar_flow', got {self.basis!r}")
+        if self.basis == "molar_flow":
+            if self.pressure is None or not float(self.pressure) > 0.0:
+                raise ValueError("JaxPFR basis='molar_flow' needs a positive total pressure 'pressure'")
+        elif self.pressure is not None or self.inert:
+            raise ValueError("JaxPFR 'pressure' and 'inert' are only used with basis='molar_flow'")
+        object.__setattr__(self, "feed", dict(self.feed))
+
+
+def _reactor_settings(reactor) -> dict:
+    """Snapshot of a reactor's settings, taken once by :func:`compile_jax`.
+
+    A compiled (and jitted) simulation must not depend on later mutation of
+    the reactor object, so every setting is read here.
+    """
+    if isinstance(reactor, JaxPFR):
+        return {"feed": dict(reactor.feed), "basis": reactor.basis,
+                "pressure": None if reactor.pressure is None else float(reactor.pressure),
+                "inert": float(reactor.inert), "cat_density": float(reactor.cat_density),
+                "velocity": float(reactor.velocity)}
+    if isinstance(reactor, CSTR):
+        basis = getattr(reactor, "basis", "concentration")
+        pressure = getattr(reactor, "pressure", None)
+        tau = getattr(reactor, "tau", None)
+        return {"inlet": dict(reactor.inlet), "basis": basis, "cat": float(reactor.cat),
+                "tau": None if tau is None else float(tau),
+                "pressure": None if pressure is None else float(pressure)}
+    if isinstance(reactor, Batch):
+        return {"initial": dict(reactor.initial), "cat": float(reactor.cat)}
+    if isinstance(reactor, DifferentialReactor):
+        return {"pressures": dict(reactor.pressures)}
+    raise TypeError(
+        f"compile_jax supports DifferentialReactor, CSTR, JaxPFR and Batch, not {type(reactor).__name__}"
+    )
+
+
+def _check_grid(points, name):
+    """Validate a concrete output grid (traced grids are left to the caller)."""
+    if isinstance(points, jax.core.Tracer):
+        return
+    a = np.atleast_1d(np.asarray(points, dtype=float))
+    if a.ndim != 1 or a.size == 0:
+        raise ValueError(f"{name} must be a non-empty 1-D sequence")
+    if not np.all(np.isfinite(a)) or np.any(a < 0):
+        raise ValueError(f"{name} must be finite and >= 0 (measured from the inlet / t = 0), got {a}")
+    if np.any(np.diff(a) < 0):
+        raise ValueError(f"{name} must be sorted in increasing order, got {a}")
 
 
 # Radau IIA, 3 stages (order 5, stiffly accurate)
@@ -678,14 +745,15 @@ class _DAE:
 class _PFRSystem(_DAE):
     """x = [gas (ng), log surface coverages (na + ns)]."""
 
-    def __init__(self, mech: JaxMechanism, reactor: PFR):
-        self.mech, self.reactor = mech, reactor
+    def __init__(self, mech: JaxMechanism, settings: dict):
+        self.mech, self.settings = mech, settings
         self.nd = mech.ng
         self.n = mech.ng + mech.na + mech.ns
         nz = mech.na + mech.ns
         self.lo = tuple([-np.inf] * mech.ng + [_ZMIN] * nz)
         self.hi = tuple([np.inf] * mech.ng + [0.0] * nz)
-        self.molar = reactor.basis == "molar_flow"
+        self.molar = settings["basis"] == "molar_flow"
+        self.coef = settings["cat_density"] if self.molar else settings["cat_density"] / settings["velocity"]
 
     def activities(self, y, p):
         _, _, P, inert = p
@@ -700,9 +768,8 @@ class _PFRSystem(_DAE):
         y, z = x[: m.ng], x[m.ng :]
         act = jnp.concatenate([self.activities(y, p), jnp.exp(z)])
         rf, rr = m._one_way(lnkf, lnK, act)
-        coef = self.reactor.cat_density if self.molar else self.reactor.cat_density / self.reactor.velocity
-        f = coef * (m._S[: m.ng] @ (rf - rr))
-        gross = coef * (m._absS[: m.ng] @ (rf + rr))
+        f = self.coef * (m._S[: m.ng] @ (rf - rr))
+        gross = self.coef * (m._absS[: m.ng] @ (rf + rr))
         return f, gross
 
     def g_scale(self, x, p):
@@ -726,8 +793,8 @@ class _PFRSystem(_DAE):
 class _BatchSystem(_DAE):
     """x = [gas concentrations (ng), adsorbate coverages (na), free sites (ns)] (linear)."""
 
-    def __init__(self, mech: JaxMechanism, reactor: Batch):
-        self.mech, self.reactor = mech, reactor
+    def __init__(self, mech: JaxMechanism, settings: dict):
+        self.mech, self.settings = mech, settings
         self.nd = mech.ng + mech.na
         self.n = mech.ng + mech.na + mech.ns
         self.lo = tuple([-np.inf] * self.n)
@@ -737,7 +804,7 @@ class _BatchSystem(_DAE):
         m = self.mech
         lnkf, lnK = p
         rf, rr = m._one_way(lnkf, lnK, x)
-        cat = jnp.concatenate([jnp.full(m.ng, self.reactor.cat), jnp.ones(m.na)])
+        cat = jnp.concatenate([jnp.full(m.ng, self.settings["cat"]), jnp.ones(m.na)])
         f = cat * (m._S[: m.ng + m.na] @ (rf - rr))
         gross = cat * (m._absS[: m.ng + m.na] @ (rf + rr))
         return f, gross
@@ -775,12 +842,14 @@ class JaxSimulation:
     - :class:`~discopt.mkm.DifferentialReactor`: ``pressures``.
       Returns ``coverage``, ``free``, ``rates``, ``production`` (net gas
       production per site, i.e. turnover frequencies).
-    - :class:`~discopt.mkm.CSTR`: ``inlet``, ``tau``. Returns
-      ``concentration`` plus the differential-reactor keys.
-    - :class:`PFR`: ``W`` (required, catalyst amounts / positions, sorted),
-      ``feed``, ``P``. Returns ``W``, ``flow`` (molar-flow basis) or
-      ``concentration``, ``mole_fraction`` (molar flow), ``coverage``,
-      ``free``, each with one row per ``W``.
+    - :class:`~discopt.mkm.CSTR`: ``inlet``, and ``tau`` (concentration basis)
+      or ``pressure`` (``basis="molar_flow"``, where the reactor supports it).
+      Returns ``concentration`` (or ``flow`` and ``mole_fraction``) plus the
+      differential-reactor keys.
+    - :class:`JaxPFR`: ``W`` (required: positions along the axial coordinate,
+      sorted, >= 0), ``feed``, ``pressure``. Returns ``W``, ``concentration``
+      or, on the molar-flow basis, ``flow`` and ``mole_fraction``, plus
+      ``coverage`` and ``free``, each with one row per ``W``.
     - :class:`~discopt.mkm.Batch`: ``t`` (required, output times, sorted),
       ``initial``, ``theta0`` (initial coverages, default a clean surface).
       Returns ``t``, ``concentration``, ``coverage``, ``free``. Use a
@@ -790,6 +859,11 @@ class JaxSimulation:
     Gas inputs may be ``{species: value}`` dicts (objects or names) or arrays
     in :attr:`gas_names` order; arrays may be traced, so design inputs are
     differentiable too.
+
+    The reactor's settings are read once, by :func:`compile_jax`
+    (:attr:`settings`); changing the reactor object afterwards does not affect
+    this simulation. ``guess`` seeds every surface solve that starts from
+    scratch: the differential steady state, the CSTR start and the PFR inlet.
     """
 
     mechanism: JaxMechanism
@@ -797,6 +871,7 @@ class JaxSimulation:
     parameters: _ParameterMap
     substeps: int = 8
     guess: object = None
+    settings: dict = field(default_factory=dict, repr=False)
     _cache: dict = field(default_factory=dict, repr=False)
 
     @property
@@ -826,7 +901,7 @@ class JaxSimulation:
             return self._differential(lnkf, lnK, **design)
         if isinstance(r, CSTR):
             return self._cstr(lnkf, lnK, **design)
-        if isinstance(r, PFR):
+        if isinstance(r, JaxPFR):
             return self._pfr(lnkf, lnK, **design)
         if isinstance(r, Batch):
             return self._batch(lnkf, lnK, **design)
@@ -841,17 +916,29 @@ class JaxSimulation:
 
     def _differential(self, lnkf, lnK, pressures=None):
         m = self.mechanism
-        gas = m.gas_vector(self.reactor.pressures if pressures is None else pressures)
+        gas = m.gas_vector(self.settings["pressures"] if pressures is None else pressures)
         z = m._steady_state_z(lnkf, lnK, gas, m._guess_z(self.guess))
         return self._surface_outputs(lnkf, lnK, gas, jnp.exp(z[: m.na]))
 
-    def _cstr(self, lnkf, lnK, inlet=None, tau=None):
+    def _cstr(self, lnkf, lnK, inlet=None, tau=None, pressure=None):
         m = self.mechanism
-        r = self.reactor
-        cin = m.gas_vector(r.inlet if inlet is None else inlet)
-        tau = jnp.asarray(r.tau if tau is None else tau, dtype=jnp.float64)
-        cat = r.cat
-        z0 = m._steady_state_z(lnkf, lnK, cin, m._guess_z(self.guess))
+        st = self.settings
+        molar = st["basis"] == "molar_flow"
+        cin = m.gas_vector(st["inlet"] if inlet is None else inlet)
+        if molar:
+            if tau is not None:
+                raise ValueError("a molar-flow CSTR takes no tau (the scale is the inlet flows and cat_density)")
+            P = jnp.asarray(st["pressure"] if pressure is None else pressure, dtype=jnp.float64)
+            act_in = P * cin / jnp.sum(cin)
+            spec = P
+        else:
+            if st["basis"] != "concentration":
+                raise ValueError(f"unsupported CSTR basis {st['basis']!r}")
+            if pressure is not None:
+                raise ValueError("CSTR 'pressure' is only used with basis='molar_flow'")
+            spec = jnp.asarray(st["tau"] if tau is None else tau, dtype=jnp.float64)
+            act_in = cin
+        z0 = m._steady_state_z(lnkf, lnK, act_in, m._guess_z(self.guess))
         x0 = jnp.concatenate([cin, z0])
         opts = _SolveOpts(
             mask=tuple([1.0] * (m.ng + m.na) + [0.0] * m.ns),
@@ -859,19 +946,30 @@ class JaxSimulation:
             hi=tuple([np.inf] * m.ng + [0.0] * (m.na + m.ns)),
             max_iter=400,
         )
-        x = _root(_cstr_fun(m, cat), x0, (lnkf, lnK, cin, tau), opts)
-        out = self._surface_outputs(lnkf, lnK, x[: m.ng], jnp.exp(x[m.ng : m.ng + m.na]))
-        out["concentration"] = x[: m.ng]
+        x = _root(_cstr_fun(m, st["cat"], molar), x0, (lnkf, lnK, cin, spec), opts)
+        y = x[: m.ng]
+        act = spec * y / jnp.sum(y) if molar else y
+        out = self._surface_outputs(lnkf, lnK, act, jnp.exp(x[m.ng : m.ng + m.na]))
+        if molar:
+            out["flow"] = y
+            out["mole_fraction"] = y / jnp.sum(y)
+        else:
+            out["concentration"] = y
         return out
 
-    def _pfr(self, lnkf, lnK, W=None, feed=None, P=None):
+    def _pfr(self, lnkf, lnK, W=None, feed=None, pressure=None):
         if W is None:
-            raise ValueError("a PFR simulation needs W (catalyst amounts / positions)")
+            raise ValueError("a PFR simulation needs W (positions along the axial coordinate)")
+        _check_grid(W, "W")
         m = self.mechanism
-        r = self.reactor
-        F0 = m.gas_vector(r.feed if feed is None else feed)
-        P = jnp.asarray(r.P if P is None else P, dtype=jnp.float64)
-        inert = jnp.asarray(r.inert, dtype=jnp.float64)
+        st = self.settings
+        if pressure is not None and st["basis"] != "molar_flow":
+            raise ValueError("JaxPFR 'pressure' is only used with basis='molar_flow'")
+        F0 = m.gas_vector(st["feed"] if feed is None else feed)
+        P = jnp.asarray(1.0 if st["pressure"] is None else st["pressure"], dtype=jnp.float64)
+        if pressure is not None:
+            P = jnp.asarray(pressure, dtype=jnp.float64)
+        inert = jnp.asarray(st["inert"], dtype=jnp.float64)
         sysm = self._system("pfr")
         p = (lnkf, lnK, P, inert)
         z0 = m._steady_state_z(lnkf, lnK, sysm.activities(F0, p), m._guess_z(self.guess))
@@ -892,9 +990,9 @@ class JaxSimulation:
     def _batch(self, lnkf, lnK, t=None, initial=None, theta0=None):
         if t is None:
             raise ValueError("a batch simulation needs output times t")
+        _check_grid(t, "t")
         m = self.mechanism
-        r = self.reactor
-        c0 = m.gas_vector(r.initial if initial is None else initial)
+        c0 = m.gas_vector(self.settings["initial"] if initial is None else initial)
         th0 = jnp.zeros(m.na) if theta0 is None else m.coverage_vector(theta0)
         x0 = jnp.concatenate([c0, th0, m.free_sites(th0)])
         ref = jax.lax.stop_gradient(jnp.concatenate([
@@ -911,8 +1009,8 @@ class JaxSimulation:
     def _system(self, kind):
         s = self._cache.get(kind)
         if s is None:
-            s = _PFRSystem(self.mechanism, self.reactor) if kind == "pfr" else _BatchSystem(
-                self.mechanism, self.reactor)
+            s = _PFRSystem(self.mechanism, self.settings) if kind == "pfr" else _BatchSystem(
+                self.mechanism, self.settings)
             self._cache[kind] = s
         return s
 
@@ -933,7 +1031,7 @@ class JaxSimulation:
         if not name:
             return arr
         m = self.mechanism
-        if key in ("coverage",):
+        if key == "coverage":
             idx = m.adsorbate_index(name)
         elif key == "free":
             idx = m.site_index(name)
@@ -959,21 +1057,27 @@ class JaxSimulation:
         return predict
 
 
-def _cstr_fun(mech: JaxMechanism, cat: float):
+def _cstr_fun(mech: JaxMechanism, cat: float, molar: bool):
+    """CSTR residual. ``spec`` is ``tau`` (concentration basis) or the total
+    pressure (molar-flow basis, unknowns are the outlet molar flows)."""
     def make():
         def f(x, args):
-            lnkf, lnK, cin, tau = args
+            lnkf, lnK, cin, spec = args
             m = mech
-            c, z = x[: m.ng], x[m.ng :]
-            act = jnp.concatenate([c, jnp.exp(z)])
-            rf, rr = m._one_way(lnkf, lnK, act)
+            y, z = x[: m.ng], x[m.ng :]
+            act = spec * y / jnp.sum(y) if molar else y
+            rf, rr = m._one_way(lnkf, lnK, jnp.concatenate([act, jnp.exp(z)]))
             prod = cat * (m._S[: m.ng] @ (rf - rr))
             gross = cat * (m._absS[: m.ng] @ (rf + rr))
-            scale = jax.lax.stop_gradient(jnp.sum(cin) / tau + gross + 1e-300)
-            gas_res = ((cin - c) / tau + prod) / scale
-            return jnp.concatenate([gas_res, m._surface_residual(z, lnkf, lnK, c)])
+            if molar:
+                scale = jax.lax.stop_gradient(jnp.sum(cin) + gross + 1e-300)
+                gas_res = (cin - y + prod) / scale
+            else:
+                scale = jax.lax.stop_gradient(jnp.sum(cin) / spec + gross + 1e-300)
+                gas_res = ((cin - y) / spec + prod) / scale
+            return jnp.concatenate([gas_res, m._surface_residual(z, lnkf, lnK, act)])
         return f
-    return _cached(mech, ("cstr", cat), make)
+    return _cached(mech, ("cstr", cat, molar), make)
 
 
 def compile_jax(
@@ -990,7 +1094,8 @@ def compile_jax(
     Parameters
     ----------
     model : MicrokineticModel
-    reactor : DifferentialReactor, CSTR, PFR or Batch
+    reactor : DifferentialReactor, CSTR, JaxPFR or Batch
+        Its settings are read now; later changes to the object are not seen.
     parameters : list, optional
         The differentiable parameters, as ``"<kind>_<step index>"`` strings
         (``"Ea_2"``, ``"lnA_0"``, ``"log10A_1"``, ``"lnkf_3"``, ``"lnKeq_3"``)
@@ -1003,15 +1108,13 @@ def compile_jax(
     substeps : int
         Radau steps per output interval (PFR, batch).
     guess : dict or array, optional
-        Starting coverages for the surface steady state (selects the branch when
-        several roots exist).
+        Starting coverages for every surface solve that starts from scratch: the
+        differential steady state, the CSTR start and the PFR inlet. It selects
+        the branch when several roots exist.
     """
+    settings = _reactor_settings(reactor)
     mech = compile_mechanism(model, T)
-    if not isinstance(reactor, (DifferentialReactor, CSTR, PFR, Batch)):
-        raise TypeError(
-            f"compile_jax supports DifferentialReactor, CSTR, PFR and Batch, not {type(reactor).__name__}"
-        )
-    return JaxSimulation(mech, reactor, _ParameterMap(mech, parameters), int(substeps), guess)
+    return JaxSimulation(mech, reactor, _ParameterMap(mech, parameters), int(substeps), guess, settings)
 
 
 # ---------------------------------------------------------------------------
@@ -1021,7 +1124,14 @@ def compile_jax(
 
 @dataclass
 class JaxFitResult:
-    """Weighted least-squares fit (see :func:`fit_least_squares`)."""
+    """Weighted least-squares fit (see :func:`fit_least_squares`).
+
+    ``covariance`` is ``FIM^-1`` when ``absolute_sigma`` (the given sigma are
+    the true measurement standard deviations), otherwise it is scaled by the
+    residual variance ``objective / (n_obs - n_free)``. ``n_failed`` counts
+    objective / Jacobian evaluations that returned non-finite values (a failed
+    solve), which the optimizer saw as a large residual and a zero gradient.
+    """
 
     names: list
     x: np.ndarray
@@ -1031,9 +1141,12 @@ class JaxFitResult:
     residuals: np.ndarray
     jacobian: np.ndarray
     n_obs: int
+    n_free: int
     success: bool
     message: str
     confidence: float = 0.95
+    absolute_sigma: bool = True
+    n_failed: int = 0
 
     @property
     def parameters(self) -> dict:
@@ -1045,11 +1158,19 @@ class JaxFitResult:
 
     @property
     def confidence_intervals(self) -> dict:
-        """Wald intervals at :attr:`confidence` (Student t with ``n_obs - n_par`` dof)."""
+        """Wald intervals at :attr:`confidence`.
+
+        Normal quantiles when ``absolute_sigma`` (sigma known); Student t with
+        ``n_obs - n_free`` degrees of freedom when the covariance was scaled by
+        the residual variance (sigma known only up to a factor).
+        """
         from scipy import stats
 
-        dof = max(self.n_obs - len(self.x), 1)
-        q = stats.t.ppf(0.5 + self.confidence / 2.0, dof)
+        p = 0.5 + self.confidence / 2.0
+        if self.absolute_sigma:
+            q = stats.norm.ppf(p)
+        else:
+            q = stats.t.ppf(p, max(self.n_obs - self.n_free, 1))
         se = self.standard_errors
         return {k: (float(v) - q * se[k], float(v) + q * se[k]) for k, v in zip(self.names, self.x)}
 
@@ -1061,6 +1182,16 @@ def _as_vec(v, n, name):
     return a
 
 
+def _param_index(index, names):
+    if isinstance(index, str):
+        if names is None:
+            raise ValueError(f"parameter {index!r} given by name: pass names= (e.g. sim.parameter_names)")
+        if index not in names:
+            raise ValueError(f"unknown parameter {index!r}; names are {list(names)}")
+        return list(names).index(index)
+    return int(index)
+
+
 def fisher_information(predict: Callable, theta, sigma) -> np.ndarray:
     """``FIM = J^T diag(1/sigma^2) J`` with ``J = d predict / d theta`` (exact, ``jax.jacfwd``)."""
     J = np.asarray(jax.jacfwd(predict)(jnp.asarray(theta, dtype=jnp.float64)))
@@ -1068,17 +1199,28 @@ def fisher_information(predict: Callable, theta, sigma) -> np.ndarray:
     return J.T @ (w[:, None] * J)
 
 
-@functools.lru_cache(maxsize=64)
 def _residual_fns(predict, free: tuple, jit: bool):
     """Weighted residual ``(u, base, y, w) -> r`` and its Jacobian, compiled once
-    per ``(predict, free set)`` so repeated fits (a profile) do not recompile."""
+    per ``(predict, free set)`` so repeated fits (a profile) do not recompile.
+
+    The cache lives on ``predict`` itself, so it is freed with it (no global
+    cache keeping simulations and their compiled code alive).
+    """
+    cache = getattr(predict, "__dict__", None)
+    store = None if cache is None else cache.setdefault("_jax_sim_residuals", {})
+    key = (free, jit)
+    if store is not None and key in store:
+        return store[key]
     free_j = jnp.asarray(free, dtype=int)
 
     def res(u, base, y, w):
         return (predict(base.at[free_j].set(u)) - y) * w
 
     jres = jax.jacfwd(res)
-    return (jax.jit(res), jax.jit(jres)) if jit else (res, jres)
+    fns = (jax.jit(res), jax.jit(jres)) if jit else (res, jres)
+    if store is not None:
+        store[key] = fns
+    return fns
 
 
 def fit_least_squares(
@@ -1091,16 +1233,23 @@ def fit_least_squares(
     names=None,
     fixed: dict | None = None,
     confidence: float = 0.95,
+    absolute_sigma: bool = True,
     jit: bool = True,
     **least_squares_kwargs,
 ) -> JaxFitResult:
     """Fit ``theta`` minimizing ``sum(((data - predict(theta)) / sigma)^2)``.
 
     Uses :func:`scipy.optimize.least_squares` with the exact JAX Jacobian, and
-    returns the FIM, covariance ``FIM^-1`` and Wald confidence intervals.
-    ``objective`` is the weighted sum of squares (the deviance under Gaussian
-    noise). ``fixed`` maps parameter indices (or names, with ``names``) to
-    values held during the fit (their covariance rows are zero).
+    returns the FIM, covariance and Wald confidence intervals. ``objective``
+    is the weighted sum of squares (the deviance under Gaussian noise).
+
+    ``absolute_sigma=True`` (default): ``sigma`` are the true measurement
+    standard deviations, the covariance is ``FIM^-1`` and the intervals use
+    normal quantiles. ``False``: ``sigma`` are relative weights, the covariance
+    is scaled by ``objective / (n_obs - n_free)`` and the intervals use Student t.
+
+    ``fixed`` maps parameter indices (or names, with ``names``) to values held
+    during the fit (their covariance rows are zero).
     """
     from scipy.optimize import least_squares
 
@@ -1108,7 +1257,7 @@ def fit_least_squares(
     npar = theta0.shape[0]
     names = list(names) if names is not None else [f"theta_{i}" for i in range(npar)]
     fixed = dict(fixed or {})
-    fixed_idx = {(names.index(k) if isinstance(k, str) else int(k)): float(v) for k, v in fixed.items()}
+    fixed_idx = {_param_index(k, names): float(v) for k, v in fixed.items()}
     free = np.array([i for i in range(npar) if i not in fixed_idx], dtype=int)
     for i, v in fixed_idx.items():
         theta0[i] = v
@@ -1117,20 +1266,27 @@ def fit_least_squares(
 
     res_j, jres_j = _residual_fns(predict, tuple(int(i) for i in free), bool(jit))
     base, yj, wj = jnp.asarray(theta0), jnp.asarray(y), jnp.asarray(w)
+    failed = [0]
 
     def res(u):
-        return res_j(u, base, yj, wj)
+        return np.asarray(res_j(jnp.asarray(u), base, yj, wj))
 
     def jres(u):
-        return jres_j(u, base, yj, wj)
+        return np.asarray(jres_j(jnp.asarray(u), base, yj, wj))
 
     def fun(u):
-        r = np.asarray(res(jnp.asarray(u)))
-        return np.where(np.isfinite(r), r, 1e10)
+        r = res(u)
+        ok = np.isfinite(r)
+        if not ok.all():
+            failed[0] += 1
+        return np.where(ok, r, 1e10)
 
     def jac(u):
-        J = np.asarray(jres(jnp.asarray(u)))
-        return np.where(np.isfinite(J), J, 0.0)
+        J = jres(u)
+        ok = np.isfinite(J)
+        if not ok.all():
+            failed[0] += 1
+        return np.where(ok, J, 0.0)
 
     if bounds is not None:
         lb, ub = bounds
@@ -1139,17 +1295,26 @@ def fit_least_squares(
         b = (lb, ub)
     else:
         b = (-np.inf, np.inf)
-    sol = least_squares(fun, theta0[free], jac=jac, bounds=b, **least_squares_kwargs)
+    if free.size:
+        sol = least_squares(fun, theta0[free], jac=jac, bounds=b, **least_squares_kwargs)
+        u, ok, msg = sol.x, bool(sol.success), str(sol.message)
+    else:
+        u, ok, msg = theta0[free], True, "no free parameters"
 
     x = theta0.copy()
-    x[free] = sol.x
-    J = np.asarray(jres(jnp.asarray(sol.x)))
-    r = np.asarray(res(jnp.asarray(sol.x)))
+    x[free] = u
+    r = res(u)
+    J = jres(u).reshape(r.shape[0], free.size)
+    obj = float(r @ r)
     fim_free = J.T @ J
+    cov_free = np.linalg.pinv(fim_free)
+    nfree = int(free.size)
+    if not absolute_sigma:
+        cov_free = cov_free * obj / max(y.shape[0] - nfree, 1)
     cov = np.zeros((npar, npar))
     fim = np.zeros((npar, npar))
     fim[np.ix_(free, free)] = fim_free
-    cov[np.ix_(free, free)] = np.linalg.pinv(fim_free)
+    cov[np.ix_(free, free)] = cov_free
     Jfull = np.zeros((J.shape[0], npar))
     Jfull[:, free] = J / w[:, None]
     return JaxFitResult(
@@ -1157,13 +1322,16 @@ def fit_least_squares(
         x=x,
         covariance=cov,
         fim=fim,
-        objective=float(r @ r),
+        objective=obj,
         residuals=r,
         jacobian=Jfull,
         n_obs=int(y.shape[0]),
-        success=bool(sol.success) and bool(np.all(np.isfinite(r))),
-        message=str(sol.message),
+        n_free=nfree,
+        success=ok and bool(np.all(np.isfinite(r))),
+        message=msg,
         confidence=confidence,
+        absolute_sigma=bool(absolute_sigma),
+        n_failed=failed[0],
     )
 
 
@@ -1177,18 +1345,28 @@ def profile_likelihood(
     *,
     bounds=None,
     names=None,
+    objective_hat: float | None = None,
     **least_squares_kwargs,
 ) -> dict:
-    """Profile of the weighted SSE over parameter ``index`` (int or name).
+    """Profile of the weighted SSE over parameter ``index`` (int, or name with ``names``).
 
     At each value the parameter is fixed and the others re-fit, warm-started
     from the previous point. Returns ``{"values", "objective", "delta",
-    "theta"}`` where ``delta = objective - min(objective)``; compare ``delta``
-    with ``chi2.ppf(0.95, 1) = 3.84`` for a 95% likelihood-ratio interval.
+    "theta", "objective_hat"}`` with ``delta = objective - objective_hat``;
+    compare ``delta`` with ``chi2.ppf(0.95, 1) = 3.84`` for a 95%
+    likelihood-ratio interval.
+
+    ``objective_hat`` is the best-fit objective (e.g. ``fit.objective``). If
+    omitted, the model is re-fit from ``theta_hat`` to get it. Either way the
+    baseline is the smallest objective seen, so ``delta >= 0`` and it does not
+    depend on the grid containing the optimum.
     """
+    idx = _param_index(index, names)
     names = list(names) if names is not None else None
-    idx = names.index(index) if isinstance(index, str) else int(index)
     theta = np.asarray(theta_hat, dtype=float).copy()
+    if objective_hat is None:
+        objective_hat = fit_least_squares(predict, data, sigma, theta, bounds=bounds, names=names,
+                                          **least_squares_kwargs).objective
     objs, thetas = [], []
     for v in np.asarray(values, dtype=float):
         r = fit_least_squares(predict, data, sigma, theta, bounds=bounds, names=names,
@@ -1197,5 +1375,6 @@ def profile_likelihood(
         thetas.append(r.x)
         theta = r.x.copy()
     objs = np.asarray(objs)
+    base = min(float(objective_hat), float(np.min(objs)))
     return {"values": np.asarray(values, dtype=float), "objective": objs,
-            "delta": objs - objs.min(), "theta": np.asarray(thetas)}
+            "delta": objs - base, "theta": np.asarray(thetas), "objective_hat": base}

@@ -18,7 +18,7 @@ from discopt._relax.differentiable import differentiable_solve_l3
 from discopt.mkm.assemble import quasi_equilibrium, site_balance_residual
 from discopt.mkm.kinetics import net_rate, rate_of_progress
 from discopt.mkm.model import MicrokineticModel, _safe
-from discopt.mkm.reactors import Reactor
+from discopt.mkm.reactors import Reactor, require_reactor
 
 from discopt.modeling.core import Expression  # type: ignore
 
@@ -218,6 +218,7 @@ def solve_steady_state(
         with a warm start, where coverages are represented as ``exp(z)`` and are
         never near the linear 0-bound.
     """
+    require_reactor(reactor, "solve_steady_state")
     if not reactor.supports_steady_state:
         raise ValueError(
             "batch reactor has no steady state; use solve_transient "

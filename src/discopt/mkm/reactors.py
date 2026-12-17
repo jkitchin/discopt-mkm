@@ -38,6 +38,16 @@ def _gas_ub(concentrations) -> float:
     return max(1e6, 1e3 * max(supplied, default=0.0))
 
 
+def require_reactor(reactor, fn: str) -> None:
+    """Reject a non-:class:`Reactor` (e.g. a :class:`~discopt.mkm.JaxPFR`) with a clear message."""
+    if isinstance(reactor, Reactor):
+        return
+    name = type(reactor).__name__
+    hint = (" JaxPFR is only for compile_jax; for an NLP plug-flow solve use solve_pfr."
+            if name == "JaxPFR" else "")
+    raise TypeError(f"{fn} needs a Reactor (DifferentialReactor, CSTR, Batch, ...), got {name}.{hint}")
+
+
 class Reactor:
     """Base reactor. Subclasses define gas treatment for steady/transient solves."""
 

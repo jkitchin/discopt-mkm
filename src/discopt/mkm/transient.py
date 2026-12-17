@@ -18,7 +18,7 @@ from discopt.dae import ContinuousSet, DAEBuilder
 from discopt.mkm.assemble import site_balance_residual
 from discopt.mkm.kinetics import net_rate
 from discopt.mkm.model import MicrokineticModel, _safe
-from discopt.mkm.reactors import Reactor
+from discopt.mkm.reactors import Reactor, require_reactor
 
 
 def _aligned_grid(dae, include_start=False):
@@ -191,6 +191,7 @@ def solve_transient(
     solver_options: dict | None = None,
 ) -> TransientSolution:
     """Integrate the microkinetic model in time over ``t_span``."""
+    require_reactor(reactor, "solve_transient")
     if any(r.equilibrated for r in mkm.reactions):
         raise ValueError("equilibrated (quasi-equilibrium) steps are only supported in steady-state solves")
     m = dm.Model(f"{mkm.name}_transient")

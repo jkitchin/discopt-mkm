@@ -141,7 +141,7 @@ def test_pfr_concentration_basis_matches_solve_pfr():
     m, _ = co_oxidation(500.0)
     CO, O2 = m._by_name["CO"], m._by_name["O2"]
     feed = {CO: 1.0, O2: 0.5}
-    sim = mk.compile_jax(m, mk.PFR(feed=feed, basis="concentration", cat_density=0.5, velocity=1.0),
+    sim = mk.compile_jax(m, mk.JaxPFR(feed=feed, cat_density=0.5, velocity=1.0),
                          parameters=["Ea_2"])
     out = sim(W=[0.5, 1.0, 2.0])
     ref = mk.solve_pfr(m, feed, length=2.0, velocity=1.0, cat_density=0.5, nfe=80)
@@ -154,7 +154,8 @@ def test_pfr_concentration_basis_matches_solve_pfr():
 def test_pfr_molar_flow_basis_matches_scipy():
     m, _ = co_oxidation(500.0)
     P, inert, cat = 2.0, 1.0, 0.3
-    sim = mk.compile_jax(m, mk.PFR(feed={"CO": 1.0, "O2": 0.5}, P=P, inert=inert, cat_density=cat))
+    sim = mk.compile_jax(m, mk.JaxPFR(feed={"CO": 1.0, "O2": 0.5}, basis="molar_flow", pressure=P,
+                                             inert=inert, cat_density=cat))
     W = np.array([0.25, 1.0, 2.0])
     out = sim(W=W)
 
@@ -178,7 +179,8 @@ def test_pfr_molar_flow_basis_matches_scipy():
 @pytest.mark.slow
 def test_two_site_pfr_conserves_atoms_and_is_differentiable():
     m = _two_site_model()
-    sim = mk.compile_jax(m, mk.PFR(feed={"CO2": 1.0, "H2": 1.0}, inert=2.0, cat_density=50.0),
+    sim = mk.compile_jax(m, mk.JaxPFR(feed={"CO2": 1.0, "H2": 1.0}, basis="molar_flow", pressure=1.0,
+                                   inert=2.0, cat_density=50.0),
                          parameters=["Ea_2", "Ea_3"])
     W = [0.1, 1.0, 10.0, 100.0]
     F = np.asarray(sim(W=W)["flow"])  # CO2, H2, CO, H2O
@@ -248,7 +250,8 @@ def test_unsupported_features_raise():
 @pytest.mark.slow
 def test_fit_fim_and_profile():
     m, _ = co_oxidation(500.0)
-    sim = mk.compile_jax(m, mk.PFR(feed={"CO": 1.0, "O2": 0.5}, inert=1.0, cat_density=0.3),
+    sim = mk.compile_jax(m, mk.JaxPFR(feed={"CO": 1.0, "O2": 0.5}, basis="molar_flow", pressure=1.0,
+                                   inert=1.0, cat_density=0.3),
                          parameters=["Ea_2", "Ea_0"])
     pred = sim.predictor(["flow:CO2", "flow:CO"], W=[0.5, 1.0, 2.0, 4.0])
     true = np.asarray(sim.theta0)
@@ -277,3 +280,120 @@ def test_fit_fim_and_profile():
         grid = [np.sum(((np.asarray(predj(np.array([v, e0]))) - y) / sigma) ** 2)
                 for e0 in np.linspace(-0.2, 0.4, 13)]
         assert obj <= min(grid) + 1e-6
+
+
+# -- review follow-ups ------------------------------------------------------------
+
+
+def _differential_predictor(parameters=("Ea_2", "lnA_0")):
+    """A cheap multi-condition predictor: CO2 TOF and CO* coverage at three CO pressures."""
+    m, reac = co_oxidation(500.0)
+    sim = mk.compile_jax(m, reac, parameters=list(parameters))
+    preds = [sim.predictor(["production:CO2", "coverage:CO*"], pressures={"CO": pco, "O2": 0.5})
+             for pco in (0.2, 1.0, 5.0)]
+
+    def predict(theta):
+        return jnp.concatenate([p(theta) for p in preds])
+
+    return sim, predict
+
+
+def test_profile_baseline_is_the_best_fit_not_the_best_grid_point():
+    sim, pred = _differential_predictor()
+    true = np.asarray(sim.theta0)
+    sigma = 1e-3
+    y = np.asarray(pred(true)) + sigma * np.random.default_rng(1).standard_normal(6)
+    fit = js.fit_least_squares(pred, y, sigma, true, names=sim.parameter_names)
+    se = fit.standard_errors["Ea_2"]
+    grid = fit.x[0] + se * np.array([4.0, 5.0, 6.0])  # skips the optimum
+    for kw in ({"objective_hat": fit.objective}, {}):
+        prof = js.profile_likelihood(pred, y, sigma, fit.x, "Ea_2", grid, names=sim.parameter_names, **kw)
+        assert prof["objective_hat"] == pytest.approx(fit.objective, rel=1e-6, abs=1e-9)
+        np.testing.assert_allclose(prof["delta"], prof["objective"] - fit.objective, rtol=1e-6)
+        assert np.all(prof["delta"] > 1.0)
+    with pytest.raises(ValueError, match="names="):
+        js.profile_likelihood(pred, y, sigma, fit.x, "Ea_2", grid)
+
+
+def test_fit_sigma_conventions_and_failure_count():
+    from scipy import stats
+
+    sim, pred = _differential_predictor()
+    true = np.asarray(sim.theta0)
+    y = np.asarray(pred(true)) + 1e-3 * np.random.default_rng(2).standard_normal(6)
+    a = js.fit_least_squares(pred, y, 1e-3, true, names=sim.parameter_names)
+    b = js.fit_least_squares(pred, y, 1e-3, true, names=sim.parameter_names, absolute_sigma=False)
+    assert a.n_failed == 0 and a.n_free == 2
+    np.testing.assert_allclose(b.covariance, a.covariance * a.objective / (6 - 2), rtol=1e-6)
+    lo, hi = a.confidence_intervals["Ea_2"]
+    assert (hi - lo) / 2 == pytest.approx(stats.norm.ppf(0.975) * a.standard_errors["Ea_2"])
+    lo, hi = b.confidence_intervals["Ea_2"]
+    assert (hi - lo) / 2 == pytest.approx(stats.t.ppf(0.975, 4) * b.standard_errors["Ea_2"])
+    # all parameters fixed: no optimization, just the objective
+    c = js.fit_least_squares(pred, y, 1e-3, true, fixed={0: true[0], 1: true[1]})
+    assert c.n_free == 0 and c.success
+
+
+def test_conflicting_parameters_on_one_step_are_rejected():
+    m, reac = co_oxidation(500.0)
+    for params in (["Ea_2", "lnkf_2"], ["lnkf_2", "lnA_2"], ["lnA_1", "log10A_1"]):
+        with pytest.raises(ValueError, match="conflicting"):
+            mk.compile_jax(m, reac, parameters=params)
+    mk.compile_jax(m, reac, parameters=["Ea_2", "lnA_2", "lnKeq_2"])  # these compose
+
+
+def test_jaxpfr_api():
+    import dataclasses
+
+    m, _ = co_oxidation(500.0)
+    with pytest.raises(ValueError, match="pressure"):
+        mk.JaxPFR(feed={"CO": 1.0}, basis="molar_flow")
+    with pytest.raises(ValueError, match="only used"):
+        mk.JaxPFR(feed={"CO": 1.0}, pressure=1.0)
+    pfr = mk.JaxPFR(feed={"CO": 1.0, "O2": 0.5})
+    assert pfr.basis == "concentration"  # same default as solve_pfr
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        pfr.cat_density = 2.0
+    with pytest.raises(TypeError, match="solve_pfr"):
+        mk.solve_steady_state(m, pfr)
+    with pytest.raises(TypeError, match="solve_pfr"):
+        mk.solve_transient(m, pfr, (0.0, 1.0))
+    sim = mk.compile_jax(m, pfr)
+    with pytest.raises(ValueError, match="sorted"):
+        sim(W=[1.0, 0.5])
+    with pytest.raises(ValueError, match=">= 0"):
+        sim(W=[-1.0, 0.5])
+
+
+def test_reactor_settings_are_read_at_compile_time():
+    m, reac = co_oxidation(500.0)
+    sim = mk.compile_jax(m, reac)
+    before = np.asarray(sim()["coverage"])
+    reac.pressures[m._by_name["CO"]] = 10.0
+    np.testing.assert_allclose(np.asarray(sim()["coverage"]), before)
+    assert not np.allclose(np.asarray(mk.compile_jax(m, reac)()["coverage"]), before)
+
+
+def test_molar_flow_cstr():
+    from scipy.optimize import fsolve
+
+    m, _ = co_oxidation(500.0)
+    CO, O2 = m._by_name["CO"], m._by_name["O2"]
+    inlet, P, cat = {CO: 1.0, O2: 0.5}, 2.0, 0.5
+    try:
+        reac = mk.CSTR(inlet, cat_density=cat, basis="molar_flow", pressure=P)
+    except TypeError:
+        pytest.skip("this CSTR has no molar-flow basis")
+    out = mk.compile_jax(m, reac)()
+    kf, kr = numeric.rate_constants(m, 500.0)
+    Fin = np.array([1.0, 0.5, 0.0])
+
+    def resid(F):
+        p = {g: P * F[i] / F.sum() for i, g in enumerate(m.gas_species)}
+        th, fr = numeric.steady_state_numeric(m, p, 500.0, theta0={a: 0.3 for a in m.adsorbates})
+        rops = numeric.rates_of_progress(m, kf, kr, th, fr, p)
+        return Fin - F + cat * np.array([numeric.net_rate(m, g, rops) for g in m.gas_species])
+
+    F = fsolve(resid, np.asarray(out["flow"]), xtol=1e-12)
+    np.testing.assert_allclose(np.asarray(out["flow"]), F, rtol=1e-7, atol=1e-10)
+    np.testing.assert_allclose(np.asarray(out["mole_fraction"]).sum(), 1.0)
