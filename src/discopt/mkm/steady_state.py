@@ -59,6 +59,9 @@ class SteadyStateSolution:
     prod_exprs: dict = None
     rate_constant_params: dict = None
     dG_params: dict = None
+    # outlet molar-flow variables of a molar-flow CSTR (``None`` otherwise);
+    # ``conc`` then holds the partial-pressure expressions the rate laws see.
+    flows: dict = None
 
     def __post_init__(self):
         self._capture_expressions()
@@ -103,7 +106,15 @@ class SteadyStateSolution:
         return self._eval(self.free_cov[site])
 
     def gas_concentration(self, gas) -> float:
+        """Gas activity at the solution: the concentration, or for a molar-flow
+        CSTR the partial pressure ``P F_i / sum_k F_k``."""
         return self._eval(self.conc[gas])
+
+    def gas_flow(self, gas) -> float:
+        """Outlet molar flow of ``gas`` (molar-flow CSTR only)."""
+        if not self.flows:
+            raise ValueError("gas_flow() needs a CSTR with basis='molar_flow'")
+        return self._eval(self.flows[gas])
 
     def rate_of_progress_expr(self, rxn):
         """discopt expression for reaction ``rxn``'s rate of progress at the solution.
@@ -295,7 +306,7 @@ def solve_steady_state(
             m, active_tol=active_tol, nlp_solver=nlp_solver, solver_options=solver_options or {}
         )
         return SteadyStateSolution(mkm, m, result, T_param, conc, theta, free_cov, reactor,
-                                   extents, U_param=mkm._U_param)
+                                   extents, U_param=mkm._U_param, flows=_reactor_flows(reactor))
 
     if method in ("auto", "feasibility"):
         return run()
@@ -311,15 +322,24 @@ def solve_steady_state(
     raise ValueError(f"unknown method {method!r}")
 
 
+def _reactor_flows(reactor):
+    """Snapshot of a molar-flow CSTR's outlet-flow variables (else ``None``)."""
+    flows = getattr(reactor, "_flows", None) if getattr(reactor, "molar_flow", False) else None
+    return dict(flows) if flows else None
+
+
 def _cstr_energy_residual(mkm, reactor, conc, theta, free_cov, T_expr, energy):
     """CSTR adiabatic/heated energy balance residual (== 0 at steady state).
 
-    ``(sum_i C_in,i Cp_i)(T_in - T)/tau + cat * sum_j (-dH_j) r_j + Q``
+    ``(sum_i C_in,i Cp_i)(T_in - T)/tau + cat * sum_j (-dH_j) r_j + Q``; for a
+    molar-flow CSTR the inlet term is ``(sum_i F_in,i Cp_i)(T_in - T)`` and ``Q``
+    is the total heat input.
     """
     from discopt.mkm.energy import heat_release_rate
 
     if not hasattr(reactor, "inlet") or not hasattr(reactor, "tau"):
         raise ValueError("energy balance requires a CSTR reactor (inlet, tau)")
+    tau = 1.0 if getattr(reactor, "molar_flow", False) else reactor.tau
     # inlet-stream heat capacity. A species whose Cp lives in a temperature-
     # dependent thermo model has ``Cp_param is None``; falling back to the constant
     # ``g.Cp`` (0.0) there silently zeros the flow term and degenerates the balance
@@ -339,7 +359,7 @@ def _cstr_energy_residual(mkm, reactor, conc, theta, free_cov, T_expr, energy):
         cp_terms.append(amount * cp)
     cp_in = dm.sum(cp_terms) if cp_terms else 0.0
     q = heat_release_rate(mkm, conc, theta, free_cov, T_expr, reactor.cat)
-    return cp_in * (energy.T_in - T_expr) / reactor.tau + q + energy.Q
+    return cp_in * (energy.T_in - T_expr) / tau + q + energy.Q
 
 
 def _solve_log(mkm, reactor, theta0, log_box, reg_weight, active_tol, nlp_solver, solver_options):
@@ -450,4 +470,4 @@ def _solve_log(mkm, reactor, theta0, log_box, reg_weight, active_tol, nlp_solver
         m, active_tol=active_tol, nlp_solver=nlp_solver, solver_options=solver_options or {}
     )
     return SteadyStateSolution(mkm, m, result, T_param, conc, theta, free_cov, reactor,
-                               U_param=mkm._U_param)
+                               U_param=mkm._U_param, flows=_reactor_flows(reactor))

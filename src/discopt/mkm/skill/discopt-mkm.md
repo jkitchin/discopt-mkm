@@ -58,7 +58,8 @@ Optional: `interactions: [{a: "CO*", b: "O*", eps: 0.1}]`, per-species
 {type: nasa7, low: [...], high: [...]}` or `{type: shomate, coeffs: [A..H]}`.
 Reactor types: `differential` (fixed `pressures`), `cstr` (`inlet`, `tau`,
 `cat_density`), `batch` (`initial`). Reactor fields are type-specific: mixing them
-(e.g. a `cstr` with `pressures`) is an error. Specs are strict — an unknown key
+(e.g. a `cstr` with `pressures`) is an error. A `cstr` that changes the number of gas
+moles should use `basis: molar_flow` with a total `pressure` (`inlet` = molar flows, no `tau`). Specs are strict — an unknown key
 anywhere (a typo like `reactons:`) is a validation error, not silently dropped.
 
 ## Tools / functions (spec in, JSON out)
