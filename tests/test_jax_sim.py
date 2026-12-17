@@ -1,5 +1,7 @@
 """The differentiable JAX simulation path (``discopt.mkm.jax_sim``)."""
 
+import warnings
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -144,7 +146,12 @@ def test_pfr_concentration_basis_matches_solve_pfr():
     sim = mk.compile_jax(m, mk.JaxPFR(feed=feed, cat_density=0.5, velocity=1.0),
                          parameters=["Ea_2"])
     out = sim(W=[0.5, 1.0, 2.0])
-    ref = mk.solve_pfr(m, feed, length=2.0, velocity=1.0, cat_density=0.5, nfe=80)
+    # 2 CO + O2 -> 2 CO2 changes the gas moles; the constant-velocity reference is
+    # intended here (it is what basis="concentration" models), so silence the
+    # solve_pfr warning about it (issued once the molar-flow basis lands, #21)
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message=r"solve_pfr\(basis='concentration'\) assumes")
+        ref = mk.solve_pfr(m, feed, length=2.0, velocity=1.0, cat_density=0.5, nfe=80)
     for i, g in enumerate(m.gas_species):
         assert float(out["concentration"][-1, i]) == pytest.approx(ref.outlet(g), rel=1e-6, abs=1e-9)
     f = sim.predictor("concentration:CO2", W=[0.5, 2.0])
@@ -354,6 +361,7 @@ def test_jaxpfr_api():
     assert pfr.basis == "concentration"  # same default as solve_pfr
     with pytest.raises(dataclasses.FrozenInstanceError):
         pfr.cat_density = 2.0
+    assert len({pfr, mk.JaxPFR(feed={"CO": 1.0, "O2": 0.5})}) == 2  # hashable, by identity
     with pytest.raises(TypeError, match="solve_pfr"):
         mk.solve_steady_state(m, pfr)
     with pytest.raises(TypeError, match="solve_pfr"):

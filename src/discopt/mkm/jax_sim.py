@@ -560,7 +560,7 @@ class _ParameterMap:
 # ---------------------------------------------------------------------------
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class JaxPFR:
     """Isothermal, isobaric plug-flow / packed-bed reactor for :func:`compile_jax` only.
 
@@ -598,7 +598,9 @@ class JaxPFR:
         Superficial velocity (``concentration`` basis only).
 
     The dataclass is frozen: a simulation reads these settings when it is
-    compiled, so build a new reactor (and simulation) to change them.
+    compiled, so build a new reactor (and simulation) to change them. It
+    compares and hashes by identity (``feed`` is a dict), like the other
+    reactor classes.
     """
 
     feed: dict
