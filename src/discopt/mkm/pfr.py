@@ -135,6 +135,7 @@ def solve_pfr(
     solver_options: dict | None = None,
     basis: str = "concentration",
     pressure: float | None = None,
+    warn_moles: bool = True,
 ) -> PFRSolution:
     """Solve a steady-state plug-flow reactor.
 
@@ -159,8 +160,9 @@ def solve_pfr(
     basis : {"concentration", "molar_flow"}
         ``"concentration"`` (default): states are concentrations at constant
         superficial velocity, ``u dC_i/dz = cat_density * sum_j nu_ij r_j``,
-        exact only when the total gas moles do not change (a warning is issued
-        when they change along the solved reactor). ``"molar_flow"``: states
+        exact only when the total gas moles do not change or the gas is dilute
+        (a warning is issued when the modelled gas moles change along the
+        solved reactor, see ``warn_moles``). ``"molar_flow"``: states
         are the molar flows ``F_i`` and the rate laws see the partial
         pressures ``P F_i / sum_k F_k``, so the change in total moles (and
         velocity) is accounted for.
@@ -168,6 +170,11 @@ def solve_pfr(
         Total pressure ``P`` (molar-flow basis only, required there), in the
         units of the mechanism's gas activities (pass ``1.0`` for a
         mole-fraction activity convention).
+    warn_moles : bool
+        Concentration basis only: warn when the total concentration of the
+        modelled gas species changes by more than 1% along the reactor. Pass
+        ``False`` for a dilute feed in an unmodelled inert carrier, where the
+        velocity barely changes and the constant-velocity form is fine.
     """
     if basis not in ("concentration", "molar_flow"):
         raise ValueError(f"basis must be 'concentration' or 'molar_flow', not {basis!r}")
@@ -182,6 +189,7 @@ def solve_pfr(
         if not sum(float(v) for v in feed.values()) > 0.0:
             raise ValueError("basis='molar_flow' needs a positive total inlet molar flow")
         pressure = float(pressure)
+        flow_eps = 1e-12 * sum(float(v) for v in feed.values())
     else:
         if velocity is None:
             raise ValueError("basis='concentration' needs the superficial 'velocity'")
@@ -213,7 +221,9 @@ def solve_pfr(
         conc = {g: states[name_g[g]] for g in mkm.gas_species}
         if molar:
             # gas activities are partial pressures P * F_i / sum_k F_k
-            total = dm.sum(list(conc.values()))
+            # a tiny offset keeps a trial point with zero total flow finite (0/eps,
+            # not 0/0); at 1e-12 of the inlet flow it does not move the solution.
+            total = dm.sum(list(conc.values())) + flow_eps
             conc = {g: pressure * f / total for g, f in conc.items()}
         theta = {a: alg[name_a[a]] for a in mkm.adsorbates}
         free = {s: alg[name_s[s]] for s in mkm.sites}
@@ -279,15 +289,15 @@ def solve_pfr(
     result = _solve_feasibility(m, nlp_solver=nlp_solver, solver_options=solver_options, fills=fills)
     sol = PFRSolution(mkm, m, cs, dae, result, name_g, name_a, dict(feed), energy is not None,
                       basis=basis, pressure=pressure)
-    if not molar:
+    if not molar and warn_moles:
         _warn_if_moles_change(sol, mkm)
     return sol
 
 
-def _warn_if_moles_change(sol: PFRSolution, mkm: MicrokineticModel, rtol: float = 1e-3) -> None:
-    """Warn when the constant-velocity model was used but the total gas
+def _warn_if_moles_change(sol: PFRSolution, mkm: MicrokineticModel, rtol: float = 1e-2) -> None:
+    """Warn when the constant-velocity model was used but the total modelled gas
     concentration changed along the solved reactor (net gas stoichiometry is
-    nonzero), which biases outlet compositions at high conversion."""
+    nonzero), which can bias outlet compositions unless the feed is dilute."""
     if sol.status != "optimal":
         return
     total = sum(sol._gas_state(g) for g in mkm.gas_species)
@@ -296,9 +306,11 @@ def _warn_if_moles_change(sol: PFRSolution, mkm: MicrokineticModel, rtol: float 
     if c_in > 0.0 and abs(c_out - c_in) > rtol * c_in:
         warnings.warn(
             f"solve_pfr(basis='concentration') assumes a constant superficial velocity, "
-            f"but the total gas concentration changed by {100 * (c_out - c_in) / c_in:+.2g}% "
-            "along the reactor (the reaction changes the number of gas moles). Use "
-            "basis='molar_flow' with a total 'pressure' for a variable-moles, "
-            "fixed-pressure reactor.",
+            f"but the total modelled gas concentration changed by "
+            f"{100 * (c_out - c_in) / c_in:+.2g}% along the reactor (the reaction changes "
+            "the number of gas moles). This may bias the results unless the feed is dilute "
+            "in an unmodelled carrier gas. Use basis='molar_flow' with a total 'pressure' "
+            "for a variable-moles, fixed-pressure reactor, or pass warn_moles=False if the "
+            "feed is dilute.",
             stacklevel=3,
         )

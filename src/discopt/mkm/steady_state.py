@@ -158,8 +158,12 @@ class SteadyStateSolution:
         return evaluate_expression(expr, self.result, self.dm_model)
 
     def to_dict(self) -> dict:
-        """JSON-serializable summary of the solved steady state."""
-        return {
+        """JSON-serializable summary of the solved steady state.
+
+        For a molar-flow CSTR, ``gas`` holds the partial pressures the rate laws
+        see and ``gas_flow`` the outlet molar flows.
+        """
+        out = {
             "status": self.status,
             "temperature": self.temperature(),
             "coverages": {a.name: self.coverage(a) for a in self.mkm.adsorbates},
@@ -168,6 +172,10 @@ class SteadyStateSolution:
             "rates_of_progress": {r.name: self.rate_of_progress(r) for r in self.mkm.reactions},
             "sensitivities_available": self.sensitivities_available,
         }
+        if self.flows:
+            out["basis"] = "molar_flow"
+            out["gas_flow"] = {g.name: self.gas_flow(g) for g in self.mkm.gas_species}
+        return out
 
     def to_html(self) -> str:
         from discopt.mkm import render
@@ -306,7 +314,7 @@ def solve_steady_state(
             m, active_tol=active_tol, nlp_solver=nlp_solver, solver_options=solver_options or {}
         )
         return SteadyStateSolution(mkm, m, result, T_param, conc, theta, free_cov, reactor,
-                                   extents, U_param=mkm._U_param, flows=_reactor_flows(reactor))
+                                   extents, U_param=mkm._U_param, flows=_reactor_flows(conc))
 
     if method in ("auto", "feasibility"):
         return run()
@@ -322,9 +330,10 @@ def solve_steady_state(
     raise ValueError(f"unknown method {method!r}")
 
 
-def _reactor_flows(reactor):
-    """Snapshot of a molar-flow CSTR's outlet-flow variables (else ``None``)."""
-    flows = getattr(reactor, "_flows", None) if getattr(reactor, "molar_flow", False) else None
+def _reactor_flows(conc):
+    """A molar-flow CSTR's outlet-flow variables, carried on its activity dict
+    (see :class:`~discopt.mkm.reactors.FlowActivities`); ``None`` otherwise."""
+    flows = getattr(conc, "flows", None)
     return dict(flows) if flows else None
 
 
@@ -470,4 +479,4 @@ def _solve_log(mkm, reactor, theta0, log_box, reg_weight, active_tol, nlp_solver
         m, active_tol=active_tol, nlp_solver=nlp_solver, solver_options=solver_options or {}
     )
     return SteadyStateSolution(mkm, m, result, T_param, conc, theta, free_cov, reactor,
-                               U_param=mkm._U_param, flows=_reactor_flows(reactor))
+                               U_param=mkm._U_param, flows=_reactor_flows(conc))

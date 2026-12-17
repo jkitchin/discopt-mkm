@@ -236,12 +236,8 @@ def _reactor(m, rs: ReactorSpec):
             raise ValueError(
                 "cstr reactor uses 'inlet' (feed concentrations) and 'tau', not "
                 "'pressures'/'initial'")
-        inlet = {_resolve(m, k): v for k, v in rs.inlet.items()}
-        if rs.basis == "molar_flow":
-            return CSTR(inlet, tau=rs.tau, cat_density=rs.cat_density, basis="molar_flow",
-                        pressure=rs.pressure)
-        return CSTR(inlet, tau=1.0 if rs.tau is None else rs.tau, cat_density=rs.cat_density,
-                    pressure=rs.pressure)
+        return CSTR({_resolve(m, k): v for k, v in rs.inlet.items()}, tau=rs.tau,
+                    cat_density=rs.cat_density, basis=rs.basis, pressure=rs.pressure)
     # batch
     if rs.pressures or rs.inlet:
         raise ValueError("batch reactor uses 'initial' (starting concentrations), not 'pressures'/'inlet'")

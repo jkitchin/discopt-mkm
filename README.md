@@ -261,6 +261,14 @@ cstr = mk.CSTR({CO: 1.0, O2: 0.5}, cat_density=0.4, basis="molar_flow", pressure
 mk.solve_steady_state(m, cstr).gas_flow(CO)                       # outlet molar flow
 ```
 
+`conversion()` is computed from the gas state: from the molar flows on the
+molar-flow basis (the true conversion), and from the concentrations on the
+concentration basis, where it equals the true conversion only when the total
+moles do not change. The concentration-basis PFR warns when they change
+(`warn_moles=False` silences it for a dilute feed in an unmodelled carrier);
+the concentration-basis `CSTR` makes the same constant-flow assumption but does
+not warn.
+
 ## Worked examples
 
 Executed Jupyter notebooks in `examples/`:

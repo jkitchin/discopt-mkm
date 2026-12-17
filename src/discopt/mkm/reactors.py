@@ -26,6 +26,21 @@ def _safe(name: str) -> str:
     return re.sub(r"[^0-9a-zA-Z_]", "_", name)
 
 
+class FlowActivities(dict):
+    """Gas activities ``{gas: P F_i / sum F}`` of a molar-flow reactor, carrying
+    the molar-flow variables they were built from in :attr:`flows`.
+
+    Keeping the flows on the dict that the model build passes around (rather
+    than on the reactor object) pairs each model's activities with that same
+    model's flow variables, even if one reactor object is used to build several
+    models at once.
+    """
+
+    def __init__(self, activities: dict, flows: dict):
+        super().__init__(activities)
+        self.flows = flows
+
+
 def _gas_ub(concentrations) -> float:
     """Adaptive upper bound for a free gas-concentration variable.
 
@@ -122,6 +137,9 @@ class CSTR(Reactor):
 
     This assumes the outlet volumetric flow equals the inlet one, exact only
     when the reaction leaves the total gas moles unchanged or the gas is dilute.
+    Unlike :func:`~discopt.mkm.pfr.solve_pfr`, no warning is issued when that
+    assumption is violated; check the total gas concentration yourself, or use
+    the molar-flow basis.
     With ``basis="molar_flow"`` the unknowns are the outlet molar flows ``F_i``
     at a fixed total ``pressure``, and the rate laws see the partial pressures
     ``P F_i / sum_k F_k``::
@@ -171,7 +189,6 @@ class CSTR(Reactor):
                 raise ValueError("CSTR 'pressure' is only used with basis='molar_flow'")
             self.pressure = None
             self.tau = 1.0 if tau is None else float(tau)
-        self._flows: dict = {}
 
     @property
     def molar_flow(self) -> bool:
@@ -186,9 +203,12 @@ class CSTR(Reactor):
         if not self.molar_flow:
             return {g: m.continuous(f"C_{_safe(g.name)}", lb=0.0, ub=ub) for g in mkm.gas_species}
         # outlet molar flows are the unknowns; the rate laws see partial pressures.
-        self._flows = {g: m.continuous(f"F_{_safe(g.name)}", lb=0.0, ub=ub) for g in mkm.gas_species}
-        total = dm.sum(list(self._flows.values()))
-        return {g: self.pressure * f / total for g, f in self._flows.items()}
+        flows = {g: m.continuous(f"F_{_safe(g.name)}", lb=0.0, ub=ub) for g in mkm.gas_species}
+        # a tiny offset keeps a trial point with zero total flow finite (0/eps,
+        # not 0/0); at 1e-12 of the inlet flow it does not move the solution.
+        eps = 1e-12 * sum(float(v) for v in self.inlet.values())
+        total = dm.sum(list(flows.values())) + eps
+        return FlowActivities({g: self.pressure * f / total for g, f in flows.items()}, flows)
 
     def nominal_gas(self, mkm: MicrokineticModel) -> dict:
         return self._inlet_activities(mkm) if self.molar_flow else dict(self.inlet)
@@ -203,24 +223,25 @@ class CSTR(Reactor):
                 rate_cache=rate_cache,
             )
             if self.molar_flow:
-                res.append(Cin - self._flows[g] + rxn_term)
+                res.append(Cin - conc.flows[g] + rxn_term)
             else:
                 res.append((Cin - conc[g]) / self.tau + rxn_term)
         return res
 
     def initial_concentration(self, g) -> float:
-        self._reject_transient_molar_flow()
+        self.reject_transient()
         return float(self.inlet.get(g, 0.0))
 
     def gas_rhs(self, g, conc, theta, free_cov, T_param, mkm: MicrokineticModel):
-        self._reject_transient_molar_flow()
+        self.reject_transient()
         Cin = float(self.inlet.get(g, 0.0))
         rxn_term = self.cat * net_rate(
             g, mkm.reactions, conc, theta, free_cov, T_param, mkm.R, mkm.Tref
         )
         return (Cin - conc[g]) / self.tau + rxn_term
 
-    def _reject_transient_molar_flow(self):
+    def reject_transient(self):
+        """Raise if this reactor cannot be integrated in time (molar-flow basis)."""
         if self.molar_flow:
             raise NotImplementedError(
                 "CSTR basis='molar_flow' is steady-state only; a transient solve needs "
