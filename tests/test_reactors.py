@@ -248,6 +248,9 @@ def test_molar_flow_cstr_flows_pair_with_their_own_model():
     b = reactor.create_gas(dm.Model("b"), m)
     assert a.flows[CO] is not b.flows[CO]
     assert not hasattr(reactor, "_flows")
+    # a copied activity dict loses .flows: fail with a clear message
+    with pytest.raises(TypeError, match="FlowActivities"):
+        reactor.gas_residuals(dict(a), {}, {}, None, m)
 
 
 def test_molar_flow_cstr_transient_rejected_up_front():

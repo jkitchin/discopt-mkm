@@ -208,6 +208,8 @@ class CSTR(Reactor):
         # not 0/0); at 1e-12 of the inlet flow it does not move the solution.
         eps = 1e-12 * sum(float(v) for v in self.inlet.values())
         total = dm.sum(list(flows.values())) + eps
+        # keep this dict as is through the model build: gas_residuals and the
+        # solution read the flow variables from its .flows (a copy would drop them).
         return FlowActivities({g: self.pressure * f / total for g, f in flows.items()}, flows)
 
     def nominal_gas(self, mkm: MicrokineticModel) -> dict:
@@ -215,6 +217,12 @@ class CSTR(Reactor):
 
     def gas_residuals(self, conc, theta, free_cov, T_param, mkm: MicrokineticModel, extents=None,
                       rate_cache=None) -> list:
+        if self.molar_flow and not isinstance(conc, FlowActivities):
+            raise TypeError(
+                "molar-flow CSTR gas_residuals needs the FlowActivities dict returned by "
+                "create_gas (it carries the molar-flow variables in .flows); it got a "
+                f"plain {type(conc).__name__}. Pass create_gas's result through unchanged "
+                "(do not copy it with dict(conc) or {**conc}).")
         res = []
         for g in mkm.gas_species:
             Cin = float(self.inlet.get(g, 0.0))
