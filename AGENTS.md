@@ -58,6 +58,9 @@ Reactor types: `differential` (fixed `pressures`), `cstr` (`inlet`, `tau`, `cat_
 (`initial`). The reactor fields are type-specific and validated: a `differential` reactor takes
 `pressures` (gas species only), a `cstr` takes `inlet`, a `batch` takes `initial` — mixing them
 (e.g. a `cstr` with `pressures`) is a clear error, not a silent all-zero feed.
+A `cstr` that changes the number of gas moles (e.g. CO + ½O₂ → CO₂) should use
+`basis: molar_flow` with a total `pressure`: `inlet` is then inlet molar flows, `cat_density` the
+total site amount, no `tau`, and the reported gas values are partial pressures `P·F_i/ΣF`.
 
 Specs are strict: an unknown key anywhere (a typo like `reactons:` or `n_electron:`, or a field on
 the wrong object) is rejected with a validation error rather than silently dropped — `validate(spec)`

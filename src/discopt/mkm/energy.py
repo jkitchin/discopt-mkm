@@ -71,8 +71,11 @@ def heat_release_rate(mkm: MicrokineticModel, conc, theta, free, T_expr, cat_den
     return cat_density * dm.sum(terms)
 
 
-def mixture_heat_capacity(mkm: MicrokineticModel, conc, T_expr=None):
-    """Volumetric gas heat capacity ``sum_i C_i Cp_i``.
+def mixture_heat_capacity(mkm: MicrokineticModel, amounts, T_expr=None):
+    """Gas heat capacity ``sum_i n_i Cp_i`` weighted by ``amounts``.
+
+    With concentrations ``C_i`` this is the volumetric heat capacity; with molar
+    flows ``F_i`` (the molar-flow PFR) it is the heat-capacity flow.
 
     A species whose heat capacity lives in a temperature-dependent ``thermo`` model
     (``Cp_param is None``) contributes ``thermo.Cp(T)`` — falling back to the
@@ -91,5 +94,5 @@ def mixture_heat_capacity(mkm: MicrokineticModel, conc, T_expr=None):
             cp = g.Cp_param
         else:
             cp = g.Cp
-        terms.append(conc[g] * cp)
+        terms.append(amounts[g] * cp)
     return dm.sum(terms)

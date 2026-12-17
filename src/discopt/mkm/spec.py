@@ -121,8 +121,10 @@ class ReactorSpec(BaseModel):
     pressures: dict[str, float] = {}
     inlet: dict[str, float] = {}
     initial: dict[str, float] = {}
-    tau: float = 1.0
+    tau: Optional[float] = None
     cat_density: float = 1.0
+    basis: Literal["concentration", "molar_flow"] = "concentration"
+    pressure: Optional[float] = None
 
 
 class ModelSpec(BaseModel):
@@ -210,6 +212,11 @@ def _reactor(m, rs: ReactorSpec):
     from discopt.mkm.reactors import CSTR, Batch, DifferentialReactor
     from discopt.mkm.species import GasSpecies
 
+    if rs.type != "cstr" and (rs.basis != "concentration" or rs.pressure is not None):
+        raise ValueError(
+            "'basis'/'pressure' apply to a cstr reactor only (molar-flow gas balance)")
+    if rs.type != "cstr" and rs.tau is not None:
+        raise ValueError("'tau' applies to a cstr reactor only")
     if rs.type == "differential":
         if rs.inlet or rs.initial:
             raise ValueError(
@@ -229,7 +236,8 @@ def _reactor(m, rs: ReactorSpec):
             raise ValueError(
                 "cstr reactor uses 'inlet' (feed concentrations) and 'tau', not "
                 "'pressures'/'initial'")
-        return CSTR({_resolve(m, k): v for k, v in rs.inlet.items()}, tau=rs.tau, cat_density=rs.cat_density)
+        return CSTR({_resolve(m, k): v for k, v in rs.inlet.items()}, tau=rs.tau,
+                    cat_density=rs.cat_density, basis=rs.basis, pressure=rs.pressure)
     # batch
     if rs.pressures or rs.inlet:
         raise ValueError("batch reactor uses 'initial' (starting concentrations), not 'pressures'/'inlet'")
@@ -279,9 +287,14 @@ def _reactor_dict(reactor):
         return {"type": "differential",
                 "pressures": {g.name: float(v) for g, v in reactor.pressures.items()}}
     if isinstance(reactor, CSTR):
-        return {"type": "cstr",
-                "inlet": {g.name: float(v) for g, v in reactor.inlet.items()},
-                "tau": reactor.tau, "cat_density": reactor.cat}
+        d = {"type": "cstr",
+             "inlet": {g.name: float(v) for g, v in reactor.inlet.items()},
+             "cat_density": reactor.cat}
+        if reactor.molar_flow:
+            d.update(basis="molar_flow", pressure=reactor.pressure)
+        else:
+            d["tau"] = reactor.tau
+        return d
     if isinstance(reactor, Batch):
         return {"type": "batch",
                 "initial": {g.name: float(v) for g, v in reactor.initial.items()},
