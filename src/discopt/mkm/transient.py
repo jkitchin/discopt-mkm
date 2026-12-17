@@ -192,6 +192,8 @@ def solve_transient(
 ) -> TransientSolution:
     """Integrate the microkinetic model in time over ``t_span``."""
     require_reactor(reactor, "solve_transient")
+    if hasattr(reactor, "reject_transient"):
+        reactor.reject_transient()
     if any(r.equilibrated for r in mkm.reactions):
         raise ValueError("equilibrated (quasi-equilibrium) steps are only supported in steady-state solves")
     m = dm.Model(f"{mkm.name}_transient")

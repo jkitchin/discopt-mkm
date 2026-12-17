@@ -226,9 +226,15 @@ core is reused throughout.
 - `DifferentialReactor` — gas at fixed partial pressures (the natural setting for
   steady-state DRC).
 - `CSTR` — well-mixed gas balance with in/outflow (steady or transient).
+  `basis="molar_flow"` (steady state) solves for outlet molar flows at a fixed
+  total `pressure` instead, for reactions that change the number of gas moles.
 - `Batch` — closed, gas evolves only by reaction (transient).
 - `solve_pfr` — plug-flow reactor as a **spatial DAE**: gas concentrations are
   axial states, surface coverages are quasi-steady-state algebraic variables.
+  The default form assumes a constant superficial velocity and warns when the
+  total gas moles change along the bed; `basis="molar_flow"` carries the molar
+  flows `F_i` along the catalyst amount `W` at a fixed total `pressure`, with
+  the rate laws seeing the partial pressures `P F_i / sum F`.
 
 Any of these can be run **non-isothermal** by passing an `EnergyBalance`:
 temperature becomes an unknown (a variable for a steady CSTR, a spatial/time
@@ -242,6 +248,26 @@ print(sol.temperature())
 pfr = mk.solve_pfr(m, feed, length=1.0, velocity=1.0, cat_density=0.02,
                    energy=EnergyBalance(T_in=500.0))                      # adiabatic PFR
 ```
+
+For a reaction that changes the number of gas moles (CO + ½O₂ → CO₂), use the
+molar-flow form: `feed` is the inlet molar flows, `length` the catalyst amount
+`W`, `cat_density` the sites per unit `W`:
+
+```python
+pfr = mk.solve_pfr(m, {CO: 1.0, O2: 0.5}, length=4.0, cat_density=0.1,
+                   basis="molar_flow", pressure=1.0)
+pfr.flow(CO), pfr.mole_fraction(CO), pfr.partial_pressure(CO)   # axial profiles
+cstr = mk.CSTR({CO: 1.0, O2: 0.5}, cat_density=0.4, basis="molar_flow", pressure=1.0)
+mk.solve_steady_state(m, cstr).gas_flow(CO)                       # outlet molar flow
+```
+
+`conversion()` is computed from the gas state: from the molar flows on the
+molar-flow basis (the true conversion), and from the concentrations on the
+concentration basis, where it equals the true conversion only when the total
+moles do not change. The concentration-basis PFR warns when they change
+(`warn_moles=False` silences it for a dilute feed in an unmodelled carrier);
+the concentration-basis `CSTR` makes the same constant-flow assumption but does
+not warn.
 
 ## Differentiable JAX simulation
 
