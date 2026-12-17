@@ -269,6 +269,59 @@ moles do not change. The concentration-basis PFR warns when they change
 the concentration-basis `CSTR` makes the same constant-flow assumption but does
 not warn.
 
+## Differentiable JAX simulation
+
+The solvers above build a collocation or feasibility NLP, which suits design and
+optimization. For parameter estimation, Fisher information and profile likelihood
+you usually want the reactor as a plain differentiable function from parameters to
+responses. `compile_jax` builds that function in pure JAX, so it composes with
+`jax.jacfwd`, `jax.jacrev` and `jax.jit`:
+
+```python
+import jax
+import discopt.mkm as mk
+from discopt.mkm import jax_sim
+
+sim = mk.compile_jax(m, mk.JaxPFR(feed={"CO": 1.0, "O2": 0.5}, basis="molar_flow", pressure=1.0,
+                                  inert=1.0, cat_density=0.3),
+                     parameters=["Ea_2", "Ea_0"])        # or lnA_j, log10A_j, lnkf_j, lnKeq_j
+out = sim(sim.theta0, W=[0.5, 1.0, 2.0])               # {"flow", "mole_fraction", "coverage", ...}
+predict = sim.predictor(["flow:CO2", "flow:CO"], W=[0.5, 1.0, 2.0])
+J = jax.jacfwd(predict)(sim.theta0)                    # exact sensitivities
+
+fit = jax_sim.fit_least_squares(predict, y_obs, sigma, sim.theta0, names=sim.parameter_names)
+fit.parameters, fit.standard_errors, fit.confidence_intervals, fit.fim
+prof = jax_sim.profile_likelihood(predict, y_obs, sigma, fit.x, "Ea_2", values)
+```
+
+- Reactors: `DifferentialReactor` (steady state, TOFs), `CSTR`, `JaxPFR` and `Batch`.
+  `JaxPFR` is for `compile_jax` only (use `solve_pfr` for the NLP); like `solve_pfr`
+  it defaults to `basis="concentration"` (constant velocity) and takes
+  `basis="molar_flow"` with a total `pressure` (molar flows along `W`, partial
+  pressures `pressure * F_i / sum F` with variable total moles, optional inert).
+  A `CSTR` with `basis="molar_flow"` is honoured too.
+- Reactor settings are read once, when `compile_jax` is called.
+- `fit_least_squares` treats `sigma` as known (`absolute_sigma=True`: covariance
+  `FIM^-1`, normal-quantile intervals); pass `absolute_sigma=False` to scale by the
+  residual variance (Student t). `profile_likelihood` measures `delta` from the
+  best fit, not from the best grid point.
+- `compile_mechanism(m)` exposes the pieces: `rates(lnkf, theta, activities)` and
+  `steady_state(lnkf, activities, guess)`.
+- The surface pseudo-steady state is a damped Newton solve in log coverages with
+  pseudo-transient continuation, differentiated by the implicit-function theorem
+  (no unrolled Newton tape). It converges to roundoff, so near-equilibrium
+  cancellations such as water-gas shift give the right degree of rate control.
+- PFR and batch are integrated with 3-stage Radau IIA (order 5, L-stable) on a
+  fixed mesh (`substeps` per output interval), the surface treated as an index-1
+  DAE. Each step is warm-started from the previous one, which keeps the surface
+  root on the branch connected to the inlet. Derivatives are exact for the
+  discretization; refine `substeps` (and use log-spaced batch times) for fast
+  transients.
+- A solve that does not converge returns `NaN` instead of a wrong number.
+- Limits: temperature is fixed per compilation; lateral interactions,
+  coverage-dependent enthalpies and quasi-equilibrated steps are not supported on
+  this path.
+
 ## Worked examples
 
 Executed Jupyter notebooks in `examples/`:
