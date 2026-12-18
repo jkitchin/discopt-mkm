@@ -53,9 +53,15 @@ def _gas_ub(concentrations) -> float:
     return max(1e6, 1e3 * max(supplied, default=0.0))
 
 
-def require_reactor(reactor, fn: str) -> None:
-    """Reject a non-:class:`Reactor` (e.g. a :class:`~discopt.mkm.JaxPFR`) with a clear message."""
+def require_reactor(reactor, fn: str, mkm: MicrokineticModel | None = None) -> None:
+    """Reject a non-:class:`Reactor` (e.g. a :class:`~discopt.mkm.JaxPFR`) with a clear message.
+
+    With ``mkm``, also :meth:`Reactor.bind` it: species-keyed settings given by
+    name are resolved, and unknown species refused.
+    """
     if isinstance(reactor, Reactor):
+        if mkm is not None:
+            reactor.bind(mkm)
         return
     name = type(reactor).__name__
     hint = (" JaxPFR is only for compile_jax; for an NLP plug-flow solve use solve_pfr."
@@ -71,6 +77,20 @@ class Reactor:
     # reactor has none, so :func:`~discopt.mkm.steady_state.solve_steady_state`
     # rejects it (see :class:`Batch`).
     supports_steady_state = True
+    # (attribute, kind) of every species-keyed setting; see `bind`.
+    _species_fields: tuple = ()
+
+    def bind(self, mkm: MicrokineticModel) -> "Reactor":
+        """Key this reactor's species settings by ``mkm``'s species objects.
+
+        Settings may be given by species name (``{"CO": 1.0}``) or object. Every
+        solve looks them up by object, so this runs at each solver entry point;
+        it is idempotent, and an unknown species is a ``KeyError``.
+        """
+        for attr, kind in self._species_fields:
+            keyed = mkm.species_keyed(getattr(self, attr), kind, f"{type(self).__name__}.{attr}")
+            setattr(self, attr, keyed)
+        return self
 
     def create_gas(self, m, mkm: MicrokineticModel) -> dict:
         """Create and return the gas concentration expressions ``{gas: expr}``."""
@@ -119,6 +139,8 @@ class DifferentialReactor(Reactor):
     """
 
     dynamic_gas = False
+
+    _species_fields = (("pressures", "gas"),)
 
     def __init__(self, pressures: dict):
         self.pressures = dict(pressures)
@@ -175,6 +197,8 @@ class CSTR(Reactor):
     """
 
     dynamic_gas = True
+
+    _species_fields = (("inlet", "gas"),)
 
     def __init__(self, inlet: dict, tau: float | None = None, cat_density: float = 1.0,
                  basis: str = "concentration", pressure: float | None = None):
@@ -308,6 +332,8 @@ class MassTransferReactor(Reactor):
 
     dynamic_gas = True
 
+    _species_fields = (("bulk", "gas"), ("km", "gas"))
+
     def __init__(self, bulk: dict, mass_transfer: dict, cat_density: float = 1.0):
         self.bulk = dict(bulk)
         self.km = dict(mass_transfer)
@@ -369,6 +395,8 @@ class RotatingDiskElectrode(MassTransferReactor):
         See :class:`MassTransferReactor`.
     """
 
+    _species_fields = (("bulk", "gas"), ("km", "gas"), ("diffusivities", "gas"))
+
     def __init__(self, bulk: dict, omega: float, diffusivities: dict,
                  kinematic_viscosity: float = 1.0e-2, cat_density: float = 1.0):
         self.omega = float(omega)
@@ -380,6 +408,8 @@ class RotatingDiskElectrode(MassTransferReactor):
 
     def limiting_current(self, species, n_electrons: float = 1.0, F: float = 1.0) -> float:
         """Levich limiting current ``n F k_m C_bulk`` for a transport-limited species."""
+        if isinstance(species, str):
+            species = next((g for g in self.km if getattr(g, "name", g) == species), species)
         return float(n_electrons * F * self.km[species] * self.bulk.get(species, 0.0))
 
 
@@ -398,6 +428,8 @@ class Batch(Reactor):
 
     dynamic_gas = True
     supports_steady_state = False
+
+    _species_fields = (("initial", "gas"),)
 
     def __init__(self, initial: dict, cat_density: float = 1.0):
         self.initial = dict(initial)

@@ -64,7 +64,7 @@ from discopt.mkm.estimate import (
 from discopt.mkm.kinetics import net_rate
 from discopt.mkm.model import MicrokineticModel, _safe
 from discopt.mkm.species import Adsorbate, Site
-from discopt.mkm.transient import _aligned_grid, _aligned_state, _solve_feasibility
+from discopt.mkm.transient import _aligned_grid, _aligned_state, solve_feasibility
 
 
 @dataclass
@@ -295,8 +295,9 @@ def _build_run(m, mkm, run, i: int, nfe: int, ncp: int, scheme: str) -> _RunBloc
 
     # piecewise-constant inputs; element boundaries aligned to their switches
     value_at, switches = {}, []
+    run_p = mkm.species_keyed(run.pressures, "gas", f"run {label} pressures")
     for g in mkm.gas_species:
-        sw, fn = _step_input(run.pressures.get(g, 0.0), g, t0, tf)
+        sw, fn = _step_input(run_p.get(g, 0.0), g, t0, tf)
         value_at[g] = fn
         switches.extend(sw.tolist())
     eb = _element_boundaries(t0, tf, switches, nfe)
@@ -511,7 +512,7 @@ def fit_kinetics_transient(
         for target, attr, value in saved:
             setattr(target, attr, value)
 
-    result = _solve_feasibility(m, nlp_solver=nlp_solver, solver_options=solver_options, fills=fills)
+    result = solve_feasibility(m, nlp_solver=nlp_solver, solver_options=solver_options, fills=fills)
     if result.status not in ("optimal", "feasible"):
         raise ValueError(f"transient estimation solve failed with status: {result.status}")
 
