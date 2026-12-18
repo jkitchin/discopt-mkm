@@ -171,6 +171,7 @@ def steady_state_numeric(
     """
     _reject_equilibrated(mkm)
     ads = mkm.adsorbates
+    pressures = mkm.species_keyed(pressures, "gas", "pressures")
     conc = {g: float(pressures.get(g, 0.0)) for g in mkm.gas_species}
 
     # When kinetics are coverage-independent the rate constants are invariant
@@ -208,6 +209,7 @@ def steady_state_numeric(
     if theta0 is None:
         x0 = np.full(n, 0.5 / max(n, 1))
     else:
+        theta0 = mkm.species_keyed(theta0, "adsorbate", "theta0")
         x0 = np.array([float(theta0.get(a, 1e-3)) for a in ads])
 
     def attempt(x0):
@@ -374,9 +376,16 @@ def integrate_coverages(mkm, conc, T, t_eval, theta0=None, dae=False, rtol=1e-8,
     _reject_equilibrated(mkm)
     solve_ivp, is_pounce = _solve_ivp()
     ads, sites = mkm.adsorbates, mkm.sites
-    conc_fn = conc if callable(conc) else (lambda t: conc)
+    if callable(conc):
+        def conc_fn(t, _raw=conc):
+            return mkm.species_keyed(_raw(t), "gas", "conc(t)")
+    else:
+        conc = mkm.species_keyed(conc, "gas", "conc")
+
+        def conc_fn(t):
+            return conc
     n = len(ads)
-    theta0 = theta0 or {}
+    theta0 = mkm.species_keyed(theta0, "adsorbate", "theta0")
     span = (float(t_eval[0]), float(t_eval[-1]))
 
     # coverage-independent kinetics: rate constants are invariant over the whole
@@ -429,6 +438,7 @@ def turnover_frequency(mkm, species, theta, free, pressures, T) -> float:
     """Net production rate of ``species`` at the given coverages/conditions."""
     _reject_equilibrated(mkm)
     kf, kr = rate_constants(mkm, T, theta)
+    pressures = mkm.species_keyed(pressures, "gas", "pressures")
     conc = {g: float(pressures.get(g, 0.0)) for g in mkm.gas_species}
     rops = rates_of_progress(mkm, kf, kr, theta, free, conc)
     return net_rate(mkm, species, rops)

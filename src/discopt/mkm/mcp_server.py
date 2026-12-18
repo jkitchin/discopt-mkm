@@ -13,7 +13,19 @@ from discopt.mkm import agent
 try:
     from mcp.server.fastmcp import FastMCP
 except ImportError as e:  # pragma: no cover
-    raise SystemExit("the MCP server needs the 'mcp' extra: uv sync --extra mcp") from e
+    try:
+        from importlib.metadata import version
+
+        found = version("mcp")
+    except Exception:
+        found = None
+    if found is None:
+        raise SystemExit(
+            "the MCP server needs the 'mcp' extra: pip install 'discopt-mkm[mcp]' "
+            "(or uv sync --extra mcp)") from e
+    raise SystemExit(
+        f"the MCP server needs mcp<2 (FastMCP), but mcp {found} is installed: "
+        "pip install 'mcp>=1.28,<2'") from e
 
 mcp = FastMCP("discopt-mkm")
 

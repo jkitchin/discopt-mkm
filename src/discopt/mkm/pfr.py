@@ -37,7 +37,7 @@ from discopt.mkm.assemble import site_balance_residual
 from discopt.mkm.energy import EnergyBalance, heat_release_rate, mixture_heat_capacity
 from discopt.mkm.kinetics import net_rate
 from discopt.mkm.model import MicrokineticModel, _safe
-from discopt.mkm.transient import _aligned_grid, _aligned_state, _solve_feasibility
+from discopt.mkm.transient import _aligned_grid, _aligned_state, solve_feasibility
 
 
 @dataclass
@@ -178,6 +178,7 @@ def solve_pfr(
     """
     if basis not in ("concentration", "molar_flow"):
         raise ValueError(f"basis must be 'concentration' or 'molar_flow', not {basis!r}")
+    feed = mkm.species_keyed(feed, "gas", "solve_pfr feed")
     molar = basis == "molar_flow"
     if molar:
         if pressure is None or not float(pressure) > 0.0:
@@ -286,7 +287,7 @@ def solve_pfr(
     for s in mkm.sites:
         fills[dae.get_state(name_s[s]).name] = float(max(free_g[s], 1e-9))
 
-    result = _solve_feasibility(m, nlp_solver=nlp_solver, solver_options=solver_options, fills=fills)
+    result = solve_feasibility(m, nlp_solver=nlp_solver, solver_options=solver_options, fills=fills)
     sol = PFRSolution(mkm, m, cs, dae, result, name_g, name_a, dict(feed), energy is not None,
                       basis=basis, pressure=pressure)
     if not molar and warn_moles:

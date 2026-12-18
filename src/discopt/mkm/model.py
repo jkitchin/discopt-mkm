@@ -182,6 +182,39 @@ class MicrokineticModel:
     def adsorbates_on(self, site: Site) -> list[Adsorbate]:
         return [a for a in self.adsorbates if a.site is site]
 
+    def species_keyed(self, mapping, kind: str = "gas", what: str = "mapping") -> dict:
+        """Re-key ``{species-or-name: value}`` by this model's species objects.
+
+        The object-level API looks values up by species object, so a dict keyed
+        by name (``{"CO": 1.0}``), or by another model's species objects, used
+        to be read as all zeros, silently. Both are resolved here by name, and a
+        key that is not a ``kind`` species of this model (``"gas"``,
+        ``"adsorbate"`` or ``"any"``) is refused rather than dropped.
+        """
+        pools = {"gas": self.gas_species, "adsorbate": self.adsorbates, "any": self.species}
+        if kind not in pools:
+            raise ValueError(f"kind must be one of {sorted(pools)}, got {kind!r}")
+        pool = pools[kind]
+        out = {}
+        for key, value in (mapping or {}).items():
+            if isinstance(key, str):
+                sp = self._by_name.get(key)
+            elif any(key is p for p in pool):
+                sp = key
+            else:
+                # a species object of another (e.g. rebuilt-from-spec) model:
+                # names are unique within a model, so match by name
+                sp = self._by_name.get(getattr(key, "name", None))
+            if sp is None or not any(sp is p for p in pool):
+                label = "species" if kind == "any" else f"{kind} species"
+                raise KeyError(
+                    f"{what}: {key!r} is not a {label} of model {self.name!r}; "
+                    f"expected one of {[p.name for p in pool]}")
+            if sp in out:
+                raise KeyError(f"{what}: {sp.name!r} is given twice (by name and by object)")
+            out[sp] = value
+        return out
+
     # -- parameter wiring -------------------------------------------------
     def wire_parameters(self, m):
         """Attach one scalar ``dm.parameter`` per differentiation handle.

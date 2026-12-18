@@ -316,8 +316,9 @@ class _MKMExperiment(Experiment):
                 if rxn.is_electrochemical:
                     rxn._U_param = U_i
                     rxn._F = mkm.F
+            obs_p = mkm.species_keyed(obs.pressures, "gas", f"observation {tag} pressures")
             conc = {
-                g: m.parameter(f"P{i}_{_safe(g.name)}", float(obs.pressures.get(g, 0.0)))
+                g: m.parameter(f"P{i}_{_safe(g.name)}", float(obs_p.get(g, 0.0)))
                 for g in mkm.gas_species
             }
             theta = {a: m.continuous(f"th{i}_{_safe(a.name)}", lb=0.0, ub=1.0) for a in mkm.adsorbates}

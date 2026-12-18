@@ -1,0 +1,112 @@
+name: release
+
+# Publish to PyPI when a GitHub release is published. Uses PyPI trusted
+# publishing (OIDC), so no API token is stored in the repository: the PyPI
+# project must list this repository, this workflow file (release.yml) and the
+# `pypi` environment as a trusted publisher.
+#
+# Manual runs (workflow_dispatch) build and check the distributions and upload
+# them to TestPyPI, which needs its own trusted publisher entry (environment
+# `testpypi`).
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check the release tag matches the package version
+        if: github.event_name == 'release'
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+          tag="${GITHUB_REF_NAME#v}"
+          if [ "$version" != "$tag" ]; then
+            echo "release tag $GITHUB_REF_NAME does not match pyproject version $version"
+            exit 1
+          fi
+
+      - name: Build sdist and wheel
+        run: uv build
+
+      - name: Check the distributions
+        run: uvx twine check --strict dist/*
+
+      - name: Smoke-test the wheel in a clean environment
+        # Installs with the newest dependencies PyPI offers (not uv.lock), as a
+        # user would get them, then runs a solve and imports the MCP server.
+        run: |
+          uv venv /tmp/smoke
+          uv pip install --python /tmp/smoke/bin/python "$(ls dist/*.whl)[mcp]"
+          cd /tmp && /tmp/smoke/bin/python -I - <<'EOF'
+          import discopt.mkm as mk
+          from discopt.mkm import agent
+          import discopt.mkm.mcp_server  # noqa: F401
+          spec = {
+              "name": "co_ox", "T": 500, "R": 8.617e-5,
+              "sites": [{"name": "*", "density": 1.0}],
+              "gas": [{"name": "CO", "H": 0.0, "S": 0.0020},
+                      {"name": "O2", "H": 0.0, "S": 0.0021},
+                      {"name": "CO2", "H": -3.0, "S": 0.0023}],
+              "adsorbates": [{"name": "CO*", "site": "*", "H": -0.8, "S": 0.0005},
+                             {"name": "O*", "site": "*", "H": -0.3, "S": 0.0005}],
+              "reactions": [{"equation": "CO + * <=> CO*", "A": 1e4, "Ea": 0.0},
+                            {"equation": "O2 + 2 * <=> 2 O*", "A": 1e4, "Ea": 0.0},
+                            {"equation": "CO* + O* -> CO2 + 2 *", "A": 1e8, "Ea": 0.7}],
+              "reactor": {"type": "differential",
+                          "pressures": {"CO": 1.0, "O2": 0.5, "CO2": 0.0}},
+          }
+          r = agent.analyze(spec, target="CO2")
+          assert r["tof"] > 0 and abs(sum(r["drc"].values()) - 1) < 1e-2, r
+          print("smoke ok:", mk.__file__, "tof", r["tof"])
+          EOF
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+  publish-pypi:
+    if: github.event_name == 'release'
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/discopt-mkm/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1
+
+  publish-testpypi:
+    if: github.event_name == 'workflow_dispatch'
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: testpypi
+      url: https://test.pypi.org/project/discopt-mkm/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          repository-url: https://test.pypi.org/legacy/

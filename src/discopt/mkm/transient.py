@@ -54,8 +54,13 @@ def _aligned_state(dae, arr, include_start=False):
 
 
 @dataclass
-class _FeasibilityResult:
-    """Minimal solve result (status + variable-value dict)."""
+class FeasibilityResult:
+    """Result of :func:`solve_feasibility`.
+
+    ``status`` is ``"optimal"``, ``"feasible"`` (a stalled-but-feasible iterate,
+    see :func:`solve_feasibility`) or the backend's status; ``x`` maps each
+    variable name to its value, shaped like the variable.
+    """
 
     status: str
     x: dict
@@ -86,10 +91,14 @@ def _build_x0(m: dm.Model, fills: dict) -> np.ndarray:
     return np.concatenate([np.atleast_1d(p).astype(float) for p in parts])
 
 
-def _solve_feasibility(
+def solve_feasibility(
     m: dm.Model, nlp_solver: str = "pounce", solver_options: dict | None = None, fills: dict | None = None
-) -> _FeasibilityResult:
+) -> FeasibilityResult:
     """Solve a continuous feasibility model directly through the NLP backend.
+
+    Public because tcat-fit's simultaneous (collocation) fit solves its own
+    discopt models through it; ``fills`` maps variable names to warm-start values
+    (a scalar or an array shaped like the variable), clipped into the bounds.
 
     Bypasses ``Model.solve`` and ``differentiable_solve``: the latter mis-handles
     mixed-shape DAE constraints when building its (here-unused) envelope-theorem
@@ -115,7 +124,7 @@ def _solve_feasibility(
         x_dict[v.name] = val.reshape(v.shape) if v.shape != () else val
         offset += size
     status = "optimal" if nlp_result.status == SolveStatus.OPTIMAL else nlp_result.status.value
-    if status == "unbounded" and _max_constraint_violation(evaluator, x_star) < 1e-6:
+    if status == "unbounded" and max_constraint_violation(evaluator, x_star) < 1e-6:
         # POUNCE reports Ipopt code 3 (Search_Direction_Becomes_Too_Small) when
         # the IPM stalls at machine precision — typically at a fully converged
         # point — and discopt's status table maps that code to "unbounded". Our
@@ -124,11 +133,11 @@ def _solve_feasibility(
         # feasible point: verify feasibility of the returned iterate and
         # reclassify, rather than trusting the label and failing the solve.
         status = "feasible"
-    return _FeasibilityResult(status, x_dict)
+    return FeasibilityResult(status, x_dict)
 
 
-def _max_constraint_violation(evaluator, x: np.ndarray) -> float:
-    """Max constraint violation of ``x`` against the model's cl/cu bounds."""
+def max_constraint_violation(evaluator, x: np.ndarray) -> float:
+    """Max constraint violation of flat ``x`` against an ``NLPEvaluator``'s cl/cu bounds."""
     from discopt.solvers.nlp_ipopt import _infer_constraint_bounds
 
     if evaluator.n_constraints == 0:
@@ -136,6 +145,12 @@ def _max_constraint_violation(evaluator, x: np.ndarray) -> float:
     g = np.asarray(evaluator.evaluate_constraints(x), dtype=float)
     cl, cu = _infer_constraint_bounds(evaluator)
     return float(np.max(np.clip(np.maximum(cl - g, g - cu), 0.0, None)))
+
+
+# The names these had while private. tcat-fit imports them, so they stay.
+_FeasibilityResult = FeasibilityResult
+_solve_feasibility = solve_feasibility
+_max_constraint_violation = max_constraint_violation
 
 
 @dataclass
@@ -191,7 +206,7 @@ def solve_transient(
     solver_options: dict | None = None,
 ) -> TransientSolution:
     """Integrate the microkinetic model in time over ``t_span``."""
-    require_reactor(reactor, "solve_transient")
+    require_reactor(reactor, "solve_transient", mkm)
     if hasattr(reactor, "reject_transient"):
         reactor.reject_transient()
     if any(r.equilibrated for r in mkm.reactions):
@@ -204,7 +219,7 @@ def solve_transient(
     # fixed-gas reactors expose gas concentrations as constant parameters
     fixed_conc = {} if reactor.dynamic_gas else reactor.create_gas(m, mkm)
 
-    theta0 = theta0 or {}
+    theta0 = mkm.species_keyed(theta0, "adsorbate", "solve_transient theta0")
     for a in mkm.adsorbates:
         dae.add_state(f"theta_{_safe(a.name)}", bounds=(0.0, 1.0), initial=float(theta0.get(a, 0.0)))
     if reactor.dynamic_gas:
@@ -244,5 +259,5 @@ def solve_transient(
     dae.discretize()
     m.minimize(0.0)
 
-    result = _solve_feasibility(m, nlp_solver=nlp_solver, solver_options=solver_options)
+    result = solve_feasibility(m, nlp_solver=nlp_solver, solver_options=solver_options)
     return TransientSolution(mkm, m, cs, dae, result, reactor, name_a, name_g)

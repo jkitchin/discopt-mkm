@@ -237,7 +237,9 @@ def solve_steady_state(
         with a warm start, where coverages are represented as ``exp(z)`` and are
         never near the linear 0-bound.
     """
-    require_reactor(reactor, "solve_steady_state")
+    require_reactor(reactor, "solve_steady_state", mkm)
+    if theta0 is not None:
+        theta0 = mkm.species_keyed(theta0, "adsorbate", "solve_steady_state theta0")
     if not reactor.supports_steady_state:
         raise ValueError(
             "batch reactor has no steady state; use solve_transient "

@@ -95,6 +95,10 @@ with `from_spec`, then `sim = mk.compile_jax(m, reactor, parameters=["Ea_2", "ln
 `discopt.mkm.jax_sim.fit_least_squares` / `fisher_information` / `profile_likelihood`. A failed solve
 returns NaN. Not supported there: lateral interactions, coverage-dependent H, `equilibrated` steps.
 
+In the object-level Python API, species-keyed dicts (reactor `pressures`/`inlet`/`initial`/`bulk`,
+`theta0`, `conc`, `feed`) may be keyed by species name (`{"CO": 1.0}`) or species object; a key that
+is not a species of the model raises `KeyError` instead of being read as zero.
+
 ## Decision guide
 
 - **Reactor**: rate/DRC at fixed conditions → `differential`. Conversion with flow → `cstr`. Time
