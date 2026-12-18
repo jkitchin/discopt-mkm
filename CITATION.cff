@@ -8,7 +8,7 @@ authors:
     orcid: "https://orcid.org/0000-0003-2625-9232"
     affiliation: Carnegie Mellon University
 repository-code: "https://github.com/jkitchin/discopt-mkm"
-version: "0.2.1"
+version: "0.2.2"
 date-released: "2026-12-18"
 license: MIT
 abstract: "Microkinetic modeling plugin for discopt: catalysis kinetics, degree of rate control, mechanism discovery and selection, and electrochemistry."

@@ -337,7 +337,7 @@ jax = [
 
 [[package]]
 name = "discopt-mkm"
-version = "0.2.1"
+version = "0.2.2"
 source = { editable = "." }
 dependencies = [
     { name = "discopt", extra = ["jax"] },
