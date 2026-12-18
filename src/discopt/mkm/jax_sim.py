@@ -39,7 +39,11 @@ continuation for the steady states) inside ``lax.while_loop``, wrapped in a
 so they stay positive and tiny coverages are resolved. If the steady-state
 solve fails from its start (e.g. a strongly bound product nearly saturates the
 surface), it is restarted from the end of an implicit-Euler transient from a
-bare surface. Reactors that evolve
+bare surface. Net rates and gas production at a surface pseudo-steady state
+are corrected onto the adsorbate balances, weighted by each step's roundoff error, so a fast,
+nearly equilibrated step does not report the roundoff of ``rf - rr`` as a rate
+(and does not mask the gas change it carries in an integration step's
+tolerance). Reactors that evolve
 (PFR along catalyst mass, batch in time) are integrated with the 3-stage
 Radau IIA method (order 5, L-stable, stiffly accurate) on a fixed mesh, the
 surface treated as an index-1 DAE. Each step is warm-started from the previous
@@ -284,6 +288,14 @@ class JaxMechanism:
                 S[pos[s], j] = nu
         self._S = jnp.asarray(S)
         self._absS = jnp.asarray(np.abs(S))
+        # reaction orders of each activity on the forward / reverse side
+        Rf, Rr = np.zeros_like(S), np.zeros_like(S)
+        for j in range(self.nr):
+            for i, c in self._reac[j]:
+                Rf[i, j] += abs(c)
+            for i, c in self._prod[j]:
+                Rr[i, j] += abs(c)
+        self._reac_order, self._prod_order = jnp.asarray(Rf), jnp.asarray(Rr)
         # site membership: B[s, :] sums adsorbates on site s plus its free site
         B = np.zeros((ns, na + ns))
         for i, a in enumerate(self.ads):
@@ -382,6 +394,65 @@ class JaxMechanism:
         """Net production rates ``(gas (ng,), adsorbates (na,))`` per site."""
         p = self._S @ self.rates(lnkf, theta, activities, lnK)
         return p[: self.ng], p[self.ng : self.ng + self.na]
+
+    # -- rates at a surface pseudo-steady state -----------------------------
+    # A fast, nearly equilibrated step has a net rate that is a tiny difference
+    # of huge one-way rates, so ``rf - rr`` carries a roundoff error that can
+    # exceed the turnover itself. At a surface steady state the adsorbate
+    # balances ``S_ads r = 0`` hold, so that error can be removed: the net
+    # rates are corrected by the smallest change, weighted by each step's
+    # expected roundoff error, that satisfies the balances. The correction
+    # lands on the steps that carry the error and leaves accurate ones as
+    # computed. Equivalently, gas production is ``M r`` with
+    # ``M = S_gas - L S_ads`` and the noisy columns of ``M`` eliminated. In
+    # exact arithmetic at a steady state both are the plain ``S r``; the
+    # weights carry no derivative (the term they would add is ``~ S_ads r = 0``).
+    def _noise(self, rf, rr, act):
+        """Expected roundoff error of each net rate, from the relative error of
+        the activities it uses. A free site comes from the site balance
+        ``1 - sum(theta)``, so on a nearly saturated surface it is known only to
+        ``eps / theta_free``; an adsorbate, stored as a log coverage, to
+        ``eps * (1 + |ln theta|)``."""
+        eps = float(np.finfo(np.float64).eps)
+        ng, na = self.ng, self.na
+        a = jnp.maximum(act, 1e-300)
+        rel = jnp.concatenate([
+            jnp.full(ng, eps),
+            eps * (1.0 + jnp.abs(jnp.log(a[ng : ng + na]))),
+            jnp.minimum(eps / a[ng + na :], 1.0),
+        ])
+        return eps * (rf + rr) + (rel @ self._reac_order) * rf + (rel @ self._prod_order) * rr
+
+    def _reduction(self, rf, rr, act):
+        """Normalized noise weights ``w`` and ``pinv(S_ads diag(w))`` (no derivatives)."""
+        w = jax.lax.stop_gradient(self._noise(rf, rr, act))
+        w = w / (jnp.max(w, initial=0.0) + 1e-300)
+        Sa = self._S[self.ng : self.ng + self.na]
+        return w, jax.lax.stop_gradient(jnp.linalg.pinv(Sa * w[None, :]))
+
+    def _balanced_rates(self, rf, rr, act):
+        """Net rates corrected onto the adsorbate balances (see above)."""
+        r = rf - rr
+        if self.na == 0:
+            return r
+        w, Ap = self._reduction(rf, rr, act)
+        Sa = self._S[self.ng : self.ng + self.na]
+        return r - w * (Ap @ (Sa @ r))
+
+    def _gas_production(self, rf, rr, act):
+        """Gas production with noisy steps eliminated, and its one-way flux scale.
+
+        Returns ``(M r, |M| (rf + rr))``: the scale counts only the steps that
+        still move gas once the surface balances are used, so a fast
+        adsorption at equilibrium does not mask the net change it carries.
+        """
+        Sg = self._S[: self.ng]
+        if self.na == 0:
+            return Sg @ (rf - rr), self._absS[: self.ng] @ (rf + rr)
+        w, Ap = self._reduction(rf, rr, act)
+        Sa = self._S[self.ng : self.ng + self.na]
+        M = Sg - ((Sg * w[None, :]) @ Ap) @ Sa
+        return M @ (rf - rr), jnp.abs(M) @ (rf + rr)
 
     # -- surface pseudo-steady state --------------------------------------
     def _surface_fluxes(self, z, lnkf, lnK, gas):
@@ -888,9 +959,8 @@ class _PFRSystem(_DAE):
         y, z = x[: m.ng], x[m.ng :]
         act = jnp.concatenate([self.activities(y, p), jnp.exp(z)])
         rf, rr = m._one_way(lnkf, lnK, act)
-        f = self.coef * (m._S[: m.ng] @ (rf - rr))
-        gross = self.coef * (m._absS[: m.ng] @ (rf + rr))
-        return f, gross
+        prod, gross = m._gas_production(rf, rr, act)
+        return self.coef * prod, self.coef * gross
 
     def g_scale(self, x, p):
         m = self.mech
@@ -1032,8 +1102,10 @@ class JaxSimulation:
     # -- reactors ------------------------------------------------------------
     def _surface_outputs(self, lnkf, lnK, gas, theta):
         m = self.mechanism
-        rates = m.rates(lnkf, theta, gas, lnK)
-        prod = (m._S @ rates)[: m.ng]
+        act = m._act(gas, theta, m.free_sites(theta))
+        rf, rr = m._one_way(lnkf, lnK, act)
+        rates = m._balanced_rates(rf, rr, act)
+        prod = m._S[: m.ng] @ rates
         return {"coverage": theta, "free": m.free_sites(theta), "rates": rates, "production": prod}
 
     def _differential(self, lnkf, lnK, pressures=None):
@@ -1188,9 +1260,10 @@ def _cstr_fun(mech: JaxMechanism, cat: float, molar: bool):
             m = mech
             y, z = x[: m.ng], x[m.ng :]
             act = spec * y / jnp.sum(y) if molar else y
-            rf, rr = m._one_way(lnkf, lnK, jnp.concatenate([act, jnp.exp(z)]))
-            prod = cat * (m._S[: m.ng] @ (rf - rr))
-            gross = cat * (m._absS[: m.ng] @ (rf + rr))
+            full = jnp.concatenate([act, jnp.exp(z)])
+            rf, rr = m._one_way(lnkf, lnK, full)
+            prod, gross = m._gas_production(rf, rr, full)
+            prod, gross = cat * prod, cat * gross
             if molar:
                 scale = jax.lax.stop_gradient(jnp.sum(cin) + gross + 1e-300)
                 gas_res = (cin - y + prod) / scale

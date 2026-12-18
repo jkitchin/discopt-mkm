@@ -550,3 +550,68 @@ def test_log_nlp_with_a_poisoning_product():
     th0, _ = numeric.steady_state_numeric(m, p, m.T, theta0={a: 1e-3 for a in m.adsorbates})
     sol = mk.solve_steady_state(m, mk.DifferentialReactor(p), coordinates="log", theta0=th0)
     np.testing.assert_allclose([sol.coverage(a) for a in m.adsorbates], ref, rtol=1e-8)
+
+
+def _toy_fast_adsorption(density=1.0):
+    """A -> C + D: A adsorbs weakly and fast (quasi-equilibrated), the surface step is slow (issue 26)."""
+    kB, h, T = 8.617333262e-5, 4.135667696e-15, 750.0
+    pre = kB * T / h
+    m = mk.Model("toy_fast_ads", T=T, R=kB)
+    s = m.site("*", density=density)
+    A, B2, C, D = m.gas("A", H=0.0), m.gas("B2", H=0.0), m.gas("C", H=0.2), m.gas("D", H=-0.2)
+    As = m.adsorbate("A*", site=s, H=0.3)
+    Bs = m.adsorbate("B*", site=s, H=-0.5)
+    Cs = m.adsorbate("C*", site=s, H=-0.3)
+    Ds = m.adsorbate("D*", site=s, H=-0.4)
+    m.step(A + s >> As, A=pre, Ea=0.0)
+    m.step(B2 + 2 * s >> 2 * Bs, A=pre, Ea=0.0)
+    m.step(C + s >> Cs, A=pre, Ea=0.0)
+    m.step(D + s >> Ds, A=pre, Ea=0.0)
+    m.step(As + s >> Cs + Ds, A=pre, Ea=1.4)
+    return m
+
+
+def test_fast_adsorption_rates_satisfy_the_surface_balances():
+    # issue 26: the net rate of a fast, nearly equilibrated adsorption is a tiny
+    # difference of ~1e10 one-way rates; computed as rf - rr it was pure
+    # roundoff (-1.3e-3 against a turnover of 1.1e-5), and gas A was reported
+    # as produced. Rates and production must satisfy the adsorbate balances.
+    m = _toy_fast_adsorption()
+    p = {"A": 5.0, "B2": 5.0, "C": 0.0, "D": 0.0}
+    sim = mk.compile_jax(m, mk.DifferentialReactor(p), parameters=["Ea_4", "lnA_0"])
+    out = sim()
+    r, prod, th = (np.asarray(out[k]) for k in ("rates", "production", "coverage"))
+    free = float(out["free"][0])
+    # the slow step's rate from the coverages alone (no cancellation in it)
+    kf, kr = numeric.rate_constants(m, m.T)
+    slow = m.reactions[4]
+    r_slow = kf[slow] * th[0] * free - kr[slow] * th[2] * th[3]
+    assert r[4] == pytest.approx(r_slow, rel=1e-10)
+    np.testing.assert_allclose(r, [r_slow, 0.0, -r_slow, -r_slow, r_slow], rtol=1e-8, atol=1e-12 * r_slow)
+    np.testing.assert_allclose(prod, [-r_slow, 0.0, r_slow, r_slow], rtol=1e-8, atol=1e-12 * r_slow)
+    f = sim.predictor(["production:C", "production:A"])
+    J = np.asarray(jax.jacfwd(f)(sim.theta0))
+    _assert_jac(J, _fd(f, sim.theta0), rtol=1e-5)
+    np.testing.assert_allclose(J[0], -J[1], rtol=1e-8, atol=1e-12 * np.max(np.abs(J)))  # A atoms
+
+
+def test_pfr_keeps_advancing_past_a_fast_adsorption():
+    # issue 26: the outlet stopped changing at W ~ 1 while the local rate was
+    # still 1.1e-5 per site; a fast step's one-way flux masked the net change
+    m = _toy_fast_adsorption()
+    F, P, cat = 1e-6, 10.0, 1.66e-6
+    sim = mk.compile_jax(m, mk.JaxPFR(feed={"A": 0.5 * F, "B2": 0.5 * F}, basis="molar_flow",
+                                       pressure=P, cat_density=cat))
+    W = np.array([1e-3, 1.0, 3.0, 10.0, 30.0])
+    flow = np.asarray(sim(W=W)["flow"])
+    assert np.all(np.isfinite(flow))
+    np.testing.assert_allclose(flow[:, 0] + flow[:, 2], 0.5 * F, rtol=1e-10)  # A atoms
+    np.testing.assert_allclose(flow[:, 2], flow[:, 3], rtol=1e-10)  # C and D made 1:1
+    np.testing.assert_allclose(flow[:, 1], 0.5 * F, rtol=1e-10)  # B2 is a spectator
+    # the turnover hardly changes over the bed (A conversion < 0.3%), so F_C
+    # grows linearly at the inlet rate, falling a little behind as A depletes
+    r0 = float(mk.compile_jax(m, mk.DifferentialReactor({"A": 0.5 * P, "B2": 0.5 * P}))()["production"][2])
+    slope = flow[:, 2] / (cat * W)
+    assert np.all(slope <= r0 * (1 + 1e-8))
+    assert np.all(slope > 0.99 * r0)
+    assert np.all(np.diff(slope) < 0)
