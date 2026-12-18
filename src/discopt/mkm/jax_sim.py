@@ -64,6 +64,7 @@ from __future__ import annotations
 
 import functools
 import math
+import warnings
 from dataclasses import dataclass, field
 from collections.abc import Callable
 
@@ -95,10 +96,16 @@ _ZMIN = -700.0  # log-coverage floor (exp(-700) ~ 1e-304)
 # absolute tolerance of an integration step, relative to the total feed (gas
 # rows) or to a full monolayer (coverage rows)
 _ATOL = 1e-10
-# a failed integration step is redone adaptively: _ATTEMPTS tries, from a step
-# _SPLIT times smaller, shrinking by _SPLIT on failure (see _DAE.integrate)
+# a failed integration step is redone adaptively: up to _ATTEMPTS tries, from a
+# step _SPLIT times smaller (or the last adaptive step, if smaller), shrinking by
+# _SPLIT on failure and doubling on success (see _DAE.integrate). A steep front
+# can need steps 1e-9 of a substep and back up again (issue 34).
 _SPLIT = 16
-_ATTEMPTS = 64
+_ATTEMPTS = 256
+# the surface residual of an integration step is normalized by at least the
+# fluxes a gas amount of this fraction of the absolute tolerance would carry
+# (see _PFRSystem.scale_activities)
+_SCALE_FLOOR = 1e-4
 # an accepted PFR step must leave the surface at a pseudo-steady state: its
 # residual, normalized by the end state's own one-way fluxes, below this
 _SURFACE_TOL = 1e-6
@@ -836,6 +843,15 @@ def _check_grid(points, name):
         raise ValueError(f"{name} must be sorted in increasing order, got {a}")
 
 
+def _warn_unresolved(failed, substeps):
+    """Host-side warning for an integration interval the adaptive steps did not cover."""
+    if np.any(np.asarray(failed)):
+        warnings.warn(
+            f"compile_jax: an integration step could not be resolved (a steep front?); the "
+            f"outputs from there on are NaN. Retry with more substeps (now {int(substeps)}) "
+            f"or a finer output grid.", RuntimeWarning)
+
+
 # Radau IIA, 3 stages (order 5, stiffly accurate)
 _S6 = math.sqrt(6.0)
 _RADAU_A = np.array([
@@ -867,7 +883,7 @@ class _DAE:
         scale = jax.lax.stop_gradient(jnp.abs(xk[: self.nd]) + jnp.abs(h) * gk + ref)
         A = jnp.asarray(_RADAU_A)
         dif = (Xs[:, : self.nd] - xk[: self.nd] - h * (A @ fs)) / scale
-        gs = self.g_scale(xk, p)
+        gs = self.g_scale(xk, p, ref)
         alg = jax.vmap(lambda xx: self.g(xx, p, gs))(Xs)
         return jnp.concatenate([dif, alg], axis=1).reshape(-1)
 
@@ -889,13 +905,17 @@ class _DAE:
         # A step whose Newton solve fails, or lands on a non-physical root of the
         # stage equations (a large step from a far-from-steady start, or across
         # a sharp front such as a reactant running out), is redone adaptively:
-        # up to ``_ATTEMPTS`` tries, starting at ``h / _SPLIT``, each try
-        # shrinking the step by ``_SPLIT`` on failure and doubling it on success;
-        # NaN if the interval is not covered. A fixed-length ``lax.scan`` (with a
-        # ``lax.cond`` that skips the tries left once done) keeps this
-        # reverse-differentiable and traces the Radau solve only once; the
-        # outer ``lax.cond`` runs it only where it is needed.
-        def adaptive(x, H):
+        # up to ``_ATTEMPTS`` tries, each shrinking the step by ``_SPLIT`` on
+        # failure and doubling it on success; NaN (and a warning) if the
+        # interval is not covered. The first try is ``h / _SPLIT``, or the
+        # step the previous adaptive pass ended with if smaller: a steep front
+        # (issue 34) can need steps 1e-9 of ``h`` across several substeps, and
+        # restarting each substep at ``h / _SPLIT`` spends the budget on
+        # shrinking again. A fixed-length ``lax.scan`` (with a ``lax.cond`` that
+        # skips the tries left once done) keeps this reverse-differentiable and
+        # traces the Radau solve only once; the outer ``lax.cond`` runs it only
+        # where it is needed.
+        def adaptive(x, H, h0):
             tiny = 1e-12 * jnp.abs(H)
 
             def attempt(c, _):
@@ -910,26 +930,31 @@ class _DAE:
 
                 return jax.lax.cond(H - done > tiny, go, lambda: (xx, done, hc)), None
 
-            (xx, done, _), _ = jax.lax.scan(attempt, (x, jnp.zeros_like(H), H / _SPLIT), None,
-                                            length=_ATTEMPTS)
-            return jnp.where(H - done > tiny, jnp.nan, xx)
+            (xx, done, hc), _ = jax.lax.scan(attempt, (x, jnp.zeros_like(H), h0), None,
+                                             length=_ATTEMPTS)
+            failed = H - done > tiny
+            jax.debug.callback(_warn_unresolved, failed, substeps)
+            return jnp.where(failed, jnp.nan, xx), hc
 
-        def step(x, h):
+        def step(c, h):
+            x, hs = c
             y = radau(x, h)
-            return jax.lax.cond(self.physical(y, p, ref), lambda: y, lambda: adaptive(x, h))
+            h0 = jax.lax.stop_gradient(jnp.minimum(hs, h / _SPLIT))
+            return jax.lax.cond(self.physical(y, p, ref), lambda: (y, jnp.asarray(jnp.inf)),
+                                lambda: adaptive(x, h, h0))
 
-        def one(x, h):
-            return step(x, h), None
+        def one(c, h):
+            return step(c, h), None
 
-        def interval(x, bounds):
+        def interval(c, bounds):
             a, b = bounds
             h = (b - a) / substeps
-            x, _ = jax.lax.scan(one, x, jnp.full((substeps,), h))
-            return x, x
+            c, _ = jax.lax.scan(one, c, jnp.full((substeps,), h))
+            return c, c[0]
 
         pts = jnp.asarray(points, dtype=jnp.float64)
         starts = jnp.concatenate([jnp.zeros(1), pts[:-1]])
-        _, xs = jax.lax.scan(interval, x0, (starts, pts))
+        _, xs = jax.lax.scan(interval, (x0, jnp.asarray(jnp.inf)), (starts, pts))
         return xs
 
     def _step_fun(self):
@@ -973,10 +998,31 @@ class _PFRSystem(_DAE):
         prod, gross = m._gas_production(rf, rr, act)
         return self.coef * prod, self.coef * gross
 
-    def g_scale(self, x, p):
+    def scale_activities(self, y, p, ref):
+        """Gas activities for the surface residual's flux scale: each at least
+        the activity of an amount ``_SCALE_FLOOR * ref`` (``ref`` is the step's
+        absolute tolerance).
+
+        Past complete conversion a reactant's amount is below its tolerance
+        (or 0), and so are the fluxes of the adsorbates it feeds. Normalized by
+        those vanishing fluxes, an adsorbate row reacts to changes in the gas
+        amount far below the tolerance (by ~1/flux), and the Radau Jacobian is
+        too ill-conditioned for Newton to converge at any but tiny steps
+        (issue 34). The surface is resolved only as finely as the gas is: an
+        adsorbate balance is normalized by at least the flux a (small fraction
+        of a) tolerance-sized amount would carry.
+        """
+        _, _, P, inert = p
+        if self.molar:
+            floor = _SCALE_FLOOR * P * ref / (jnp.sum(jnp.maximum(y, 0.0)) + inert)
+        else:
+            floor = _SCALE_FLOOR * ref
+        return jnp.maximum(self.activities(y, p), floor)
+
+    def g_scale(self, x, p, ref):
         m = self.mech
         lnkf, lnK, _, _ = p
-        return m._surface_scale(x[m.ng :], lnkf, lnK, self.activities(x[: m.ng], p))
+        return m._surface_scale(x[m.ng :], lnkf, lnK, self.scale_activities(x[: m.ng], p, ref))
 
     def physical(self, x, p, ref):
         """Finite, gas amounts not negative beyond the step tolerance
@@ -993,12 +1039,15 @@ class _PFRSystem(_DAE):
         fluxes are all orders of magnitude below that scale: a spurious root
         that no later step can leave (issue 31). The residual normalized by the
         end state's own fluxes rejects it (it is O(1) there, roundoff at a
-        genuine root).
+        genuine root). As in the steps, a flux is resolved only down to what a
+        tolerance-sized gas amount carries (:meth:`scale_activities`).
         """
         m = self.mech
         lnkf, lnK, _, _ = p
         y, z = x[: m.ng], x[m.ng :]
-        res = m._surface_residual(jnp.where(jnp.isfinite(z), z, 0.0), lnkf, lnK, self.activities(y, p))
+        z = jnp.where(jnp.isfinite(z), z, 0.0)
+        scale = m._surface_scale(z, lnkf, lnK, self.scale_activities(y, p, ref))
+        res = m._surface_residual(z, lnkf, lnK, self.activities(y, p), scale)
         return (jnp.all(jnp.isfinite(x)) & jnp.all(y > -ref)
                 & (_norm(jax.lax.stop_gradient(res)) < _SURFACE_TOL))
 
@@ -1028,7 +1077,7 @@ class _BatchSystem(_DAE):
         gross = cat * (m._absS[: m.ng + m.na] @ (rf + rr))
         return f, gross
 
-    def g_scale(self, x, p):
+    def g_scale(self, x, p, ref):
         return None
 
     def physical(self, x, p, ref):

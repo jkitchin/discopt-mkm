@@ -525,6 +525,59 @@ def test_pfr_rejects_a_dead_surface_at_the_conversion_front(substeps):
     assert np.all(np.isfinite(J))
 
 
+def _toy_steep_front():
+    # issue 34: the issue 31 toy with a fast surface reaction at 550 K; the
+    # conversion front is very steep (Ea_2 is the parameter)
+    pre = _KB * 550.0 / _H
+    m = mk.Model("toy_LH3", T=550.0, R=_KB)
+    s = m.site("*", density=1.0)
+    A, B2, AB = m.gas("A", H=0.0), m.gas("B2", H=0.0), m.gas("AB", H=-2.44)
+    As, Bs = m.adsorbate("A*", site=s, H=-0.22), m.adsorbate("B*", site=s, H=-0.64)
+    m.step(A + s >> As, A=pre, Ea=0.005)
+    m.step(B2 + 2 * s >> 2 * Bs, A=pre, Ea=0.87)
+    m.step(As + Bs >> AB + 2 * s, A=pre, Ea=0.12)
+    return m
+
+
+def _steep_front_sim(substeps):
+    F, cat = 1e-4, 1.66e-6
+    return mk.compile_jax(_toy_steep_front(), mk.JaxPFR(feed={"A": 0.5 * F, "B2": 0.5 * F},
+                                                         basis="molar_flow", pressure=1.0,
+                                                         cat_density=cat),
+                          parameters=["Ea_2"], substeps=substeps)
+
+
+@pytest.mark.parametrize("substeps", [1, 8, 32])
+def test_pfr_resolves_a_steep_conversion_front(substeps):
+    # issue 34: with a fast surface step the front falls inside one substep and
+    # needs steps ~1e-9 of it; the adaptive budget ran out (NaN at substeps 8
+    # and 32), and past the front the depleted reactant's adsorbate balance,
+    # normalized by its vanishing flux, made the step Jacobian too
+    # ill-conditioned for Newton
+    sim = _steep_front_sim(substeps)
+    W = [0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 4.0]
+    for Ea in (0.02, 0.12, 0.2, 0.3):
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            y = np.asarray(sim(np.array([Ea]), W=W)["mole_fraction"])
+            jax.effects_barrier()
+        assert np.all(np.isfinite(y)), Ea
+        np.testing.assert_allclose(y[1:], [[0.0, 1 / 3, 2 / 3]] * (len(W) - 1), atol=1e-12)
+    J = np.asarray(jax.jacfwd(sim.predictor("mole_fraction:AB", W=W))(sim.theta0))
+    assert np.all(np.isfinite(J))
+
+
+def test_pfr_warns_when_a_step_cannot_be_resolved(monkeypatch):
+    # issue 34: a NaN outlet from an unresolved step comes with a warning that
+    # names substeps
+    monkeypatch.setattr(js, "_ATTEMPTS", 1)
+    sim = _steep_front_sim(1)
+    with pytest.warns(RuntimeWarning, match="substeps"):
+        y = np.asarray(sim(W=[0.25, 0.5])["mole_fraction"])
+        jax.effects_barrier()
+    assert np.all(np.isnan(y[1]))
+
+
 @pytest.mark.parametrize("H_Cs", [-1.0, -1.5])
 def test_steady_state_with_a_poisoning_product(H_Cs):
     # issue 24: a strongly bound product absent from the gas covers ~all sites
