@@ -1,5 +1,6 @@
 """The differentiable JAX simulation path (``discopt.mkm.jax_sim``)."""
 
+import os
 import warnings
 
 import jax
@@ -496,6 +497,34 @@ def test_pfr_stays_finite_past_complete_conversion(substeps):
     assert np.max(np.abs(J[tail])) < 1e-8  # the limit does not depend on the barrier
 
 
+@pytest.mark.parametrize("substeps", [2, 8, 32])
+def test_pfr_rejects_a_dead_surface_at_the_conversion_front(substeps):
+    # issue 31: near the front where A runs out, an integration step landed on
+    # a spurious root (surface fully covered by B*, gas frozen) that passed as
+    # converged against the step-start flux scale; no later step could leave it
+    # and the outlet was NaN at the default substeps
+    pre = _KB * 500.0 / _H
+    m = mk.Model("toy_LH2", T=500.0, R=_KB)
+    s = m.site("*", density=1.0)
+    A, B2, AB = m.gas("A", H=0.0), m.gas("B2", H=0.0), m.gas("AB", H=-2.44)
+    As, Bs = m.adsorbate("A*", site=s, H=-0.22), m.adsorbate("B*", site=s, H=-0.64)
+    m.step(A + s >> As, A=pre, Ea=0.0)
+    m.step(B2 + 2 * s >> 2 * Bs, A=pre, Ea=0.98)
+    m.step(As + Bs >> AB + 2 * s, A=pre, Ea=0.75)
+    F, cat = 1e-4, 1.66e-6
+    sim = mk.compile_jax(m, mk.JaxPFR(feed={"A": 0.5 * F, "B2": 0.5 * F}, basis="molar_flow",
+                                       pressure=1.0, cat_density=cat), parameters=["Ea_2"],
+                         substeps=substeps)
+    W = np.array([10.0, 50.0, 70.0, 100.0])
+    y = np.asarray(sim(W=W)["mole_fraction"])
+    assert np.all(np.isfinite(y))
+    np.testing.assert_allclose(y[:2], [[0.473824, 0.491275, 0.034901], [0.30575, 0.43525, 0.259]],
+                               rtol=5e-5)  # 2 coarse steps per interval: truncation error
+    np.testing.assert_allclose(y[2:], [[0.0, 1 / 3, 2 / 3]] * 2, atol=1e-11)
+    J = np.asarray(jax.jacfwd(sim.predictor("mole_fraction:AB", W=W))(sim.theta0))
+    assert np.all(np.isfinite(J))
+
+
 @pytest.mark.parametrize("H_Cs", [-1.0, -1.5])
 def test_steady_state_with_a_poisoning_product(H_Cs):
     # issue 24: a strongly bound product absent from the gas covers ~all sites
@@ -615,3 +644,30 @@ def test_pfr_keeps_advancing_past_a_fast_adsorption():
     assert np.all(slope <= r0 * (1 + 1e-8))
     assert np.all(slope > 0.99 * r0)
     assert np.all(np.diff(slope) < 0)
+
+
+@pytest.mark.skipif(not os.path.exists("/proc/self/maps"), reason="needs /proc (Linux)")
+def test_simulations_release_their_compiled_programs():
+    # found with issue 31: every simulation call left ~1100 memory mappings of
+    # compiled programs in JAX's global caches after the simulation was gone;
+    # ~55 simulations in one process hit the kernel limit (vm.max_map_count)
+    # and XLA aborted the process when it could not start a thread
+    import gc
+
+    def maps():
+        with open("/proc/self/maps") as f:
+            return sum(1 for _ in f)
+
+    m = _toy_lh()
+
+    def run():
+        sim = mk.compile_jax(m, mk.JaxPFR(feed={"A": 0.5, "B2": 0.5}, basis="molar_flow", pressure=1.0))
+        assert np.all(np.isfinite(np.asarray(sim(W=[1e-3, 1.0])["flow"])))
+
+    run()
+    gc.collect()
+    base = maps()
+    for _ in range(5):
+        run()
+    gc.collect()
+    assert maps() - base < 500  # was ~5500 (about 1100 per simulation)
