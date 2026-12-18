@@ -99,6 +99,9 @@ _ATOL = 1e-10
 # _SPLIT times smaller, shrinking by _SPLIT on failure (see _DAE.integrate)
 _SPLIT = 16
 _ATTEMPTS = 64
+# an accepted PFR step must leave the surface at a pseudo-steady state: its
+# residual, normalized by the end state's own one-way fluxes, below this
+_SURFACE_TOL = 1e-6
 
 
 # ---------------------------------------------------------------------------
@@ -893,7 +896,7 @@ class _DAE:
                 def go():
                     h = jnp.minimum(hc, H - done)
                     y = radau(xx, h)
-                    ok = self.physical(y, ref)
+                    ok = self.physical(y, p, ref)
                     return (jnp.where(ok, y, xx), jnp.where(ok, done + h, done),
                             jnp.where(ok, 2.0 * hc, hc / _SPLIT))
 
@@ -905,7 +908,7 @@ class _DAE:
 
         def step(x, h):
             y = radau(x, h)
-            return jax.lax.cond(self.physical(y, ref), lambda: y, lambda: adaptive(x, h))
+            return jax.lax.cond(self.physical(y, p, ref), lambda: y, lambda: adaptive(x, h))
 
         def one(x, h):
             return step(x, h), None
@@ -967,13 +970,29 @@ class _PFRSystem(_DAE):
         lnkf, lnK, _, _ = p
         return m._surface_scale(x[m.ng :], lnkf, lnK, self.activities(x[: m.ng], p))
 
-    def physical(self, x, ref):
-        """Finite, and gas amounts not negative beyond the step tolerance
-        (coverages are bounded by the log coordinates). A step that overshoots
-        a reactant's complete conversion is split: past that point its activity
-        is clamped at 0, so an overshoot would otherwise persist downstream."""
-        y = x[: self.mech.ng]
-        return jnp.all(jnp.isfinite(x)) & jnp.all(y > -ref)
+    def physical(self, x, p, ref):
+        """Finite, gas amounts not negative beyond the step tolerance
+        (coverages are bounded by the log coordinates), and the surface at its
+        pseudo-steady state.
+
+        A step that overshoots a reactant's complete conversion is split: past
+        that point its activity is clamped at 0, so an overshoot would otherwise
+        persist downstream.
+
+        The stage equations normalize the surface residual by the fluxes at the
+        step start, so near a sharp front (a reactant running out) Newton can
+        land on a dead surface, e.g. one fully covered by an adsorbate whose
+        fluxes are all orders of magnitude below that scale: a spurious root
+        that no later step can leave (issue 31). The residual normalized by the
+        end state's own fluxes rejects it (it is O(1) there, roundoff at a
+        genuine root).
+        """
+        m = self.mech
+        lnkf, lnK, _, _ = p
+        y, z = x[: m.ng], x[m.ng :]
+        res = m._surface_residual(jnp.where(jnp.isfinite(z), z, 0.0), lnkf, lnK, self.activities(y, p))
+        return (jnp.all(jnp.isfinite(x)) & jnp.all(y > -ref)
+                & (_norm(jax.lax.stop_gradient(res)) < _SURFACE_TOL))
 
     def g(self, x, p, scale):
         m = self.mech
@@ -1004,7 +1023,7 @@ class _BatchSystem(_DAE):
     def g_scale(self, x, p):
         return None
 
-    def physical(self, x, ref):
+    def physical(self, x, p, ref):
         """Finite, gas not negative and coverages in [0, 1], beyond tolerance."""
         m = self.mech
         tol = 1e3 * ref

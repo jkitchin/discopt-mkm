@@ -496,6 +496,34 @@ def test_pfr_stays_finite_past_complete_conversion(substeps):
     assert np.max(np.abs(J[tail])) < 1e-8  # the limit does not depend on the barrier
 
 
+@pytest.mark.parametrize("substeps", [2, 8, 32])
+def test_pfr_rejects_a_dead_surface_at_the_conversion_front(substeps):
+    # issue 31: near the front where A runs out, an integration step landed on
+    # a spurious root (surface fully covered by B*, gas frozen) that passed as
+    # converged against the step-start flux scale; no later step could leave it
+    # and the outlet was NaN at the default substeps
+    pre = _KB * 500.0 / _H
+    m = mk.Model("toy_LH2", T=500.0, R=_KB)
+    s = m.site("*", density=1.0)
+    A, B2, AB = m.gas("A", H=0.0), m.gas("B2", H=0.0), m.gas("AB", H=-2.44)
+    As, Bs = m.adsorbate("A*", site=s, H=-0.22), m.adsorbate("B*", site=s, H=-0.64)
+    m.step(A + s >> As, A=pre, Ea=0.0)
+    m.step(B2 + 2 * s >> 2 * Bs, A=pre, Ea=0.98)
+    m.step(As + Bs >> AB + 2 * s, A=pre, Ea=0.75)
+    F, cat = 1e-4, 1.66e-6
+    sim = mk.compile_jax(m, mk.JaxPFR(feed={"A": 0.5 * F, "B2": 0.5 * F}, basis="molar_flow",
+                                       pressure=1.0, cat_density=cat), parameters=["Ea_2"],
+                         substeps=substeps)
+    W = np.array([10.0, 50.0, 70.0, 100.0])
+    y = np.asarray(sim(W=W)["mole_fraction"])
+    assert np.all(np.isfinite(y))
+    np.testing.assert_allclose(y[:2], [[0.473824, 0.491275, 0.034901], [0.30575, 0.43525, 0.259]],
+                               rtol=5e-5)  # 2 coarse steps per interval: truncation error
+    np.testing.assert_allclose(y[2:], [[0.0, 1 / 3, 2 / 3]] * 2, atol=1e-11)
+    J = np.asarray(jax.jacfwd(sim.predictor("mole_fraction:AB", W=W))(sim.theta0))
+    assert np.all(np.isfinite(J))
+
+
 @pytest.mark.parametrize("H_Cs", [-1.0, -1.5])
 def test_steady_state_with_a_poisoning_product(H_Cs):
     # issue 24: a strongly bound product absent from the gas covers ~all sites
