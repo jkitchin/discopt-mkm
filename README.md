@@ -1,6 +1,6 @@
 <div align="center">
 
-![discopt-mkm logo](images/logo-banner.png)
+![discopt-mkm logo](https://raw.githubusercontent.com/jkitchin/discopt-mkm/main/images/logo-banner.png)
 
 </div>
 
@@ -194,7 +194,7 @@ independent check.
 
 For LLM agents (and anyone who prefers data over the operator DSL), a mechanism
 can be a **spec** — a dict/YAML with string reaction equations — and results come
-back as **JSON**. See [`AGENTS.md`](AGENTS.md) for the full guide.
+back as **JSON**. See [`AGENTS.md`](https://github.com/jkitchin/discopt-mkm/blob/main/AGENTS.md) for the full guide.
 
 ```python
 from discopt.mkm import agent
@@ -606,9 +606,16 @@ here. The degree-of-rate-control concept itself is due to Stegelmann, Andreasen
 & Campbell ([2009](https://doi.org/10.1021/ja9000097)) and Campbell
 ([2017](https://doi.org/10.1021/acscatal.7b00115)).
 
-Full, DOI-verified BibTeX entries are in [`references.bib`](references.bib).
+Full, DOI-verified BibTeX entries are in [`references.bib`](https://github.com/jkitchin/discopt-mkm/blob/main/references.bib).
 
-## Install (uv)
+## Install
+
+```bash
+pip install discopt-mkm            # or: uv add discopt-mkm
+pip install "discopt-mkm[mcp]"     # also the MCP server for LLM agents
+```
+
+### Development install (uv)
 
 The project is managed with [uv](https://docs.astral.sh/uv/). `discopt-mkm` is a
 `discopt` namespace plugin: it installs under the `discopt` package (as
@@ -634,7 +641,7 @@ editable clone of `github.com/jkitchin/discopt`.
 
 ### Use it from an LLM agent (skill + MCP)
 
-After `uv sync` the package installs two console scripts. Install the Claude skill
+After installing (`pip install` or `uv sync`) the package provides two console scripts. Install the Claude skill
 (auto-discovered usage guide) and register the MCP server in one go:
 
 ```bash
@@ -651,7 +658,7 @@ claude mcp add discopt-mkm -- discopt-mkm-mcp
 ```
 
 The skill teaches an agent the spec format and tool workflow (see
-[`AGENTS.md`](AGENTS.md)); the MCP server exposes `validate`, `solve`, `analyze`,
+[`AGENTS.md`](https://github.com/jkitchin/discopt-mkm/blob/main/AGENTS.md)); the MCP server exposes `validate`, `solve`, `analyze`,
 `degree_of_rate_control`, `apparent_kinetics`, `structure`, `report`,
 `spec_schema`, and the electrochemistry tools `current`, `tafel_slope`,
 `che_diagram` and `limiting_potential` as callable tools.

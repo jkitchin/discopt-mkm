@@ -12,6 +12,20 @@ requires-python = ">=3.12"  # discopt ships cp312-abi3 wheels only
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [{ name = "John Kitchin", email = "jkitchin@andrew.cmu.edu" }]
+keywords = [
+    "microkinetic modeling", "catalysis", "kinetics", "degree of rate control",
+    "electrochemistry", "jax", "discopt",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Chemistry",
+]
 dependencies = [
     # >=0.8 renamed the internal AD package (discopt._jax -> discopt._relax) and
     # added the public discopt.parametric API this plugin compiles expressions
@@ -35,9 +49,17 @@ dependencies = [
     "sympy>=1.14.0",
 ]
 
+[project.urls]
+Homepage = "https://github.com/jkitchin/discopt-mkm"
+Documentation = "https://jkitchin.github.io/discopt-mkm/"
+Source = "https://github.com/jkitchin/discopt-mkm"
+Issues = "https://github.com/jkitchin/discopt-mkm/issues"
+
 [project.optional-dependencies]
 mcp = [
-    "mcp>=1.28.0",
+    # <2: mcp 2.0 renamed FastMCP to MCPServer (mcp.server.mcpserver), so the
+    # server's `from mcp.server.fastmcp import FastMCP` fails on 2.x.
+    "mcp>=1.28.0,<2",
 ]
 
 [project.scripts]
