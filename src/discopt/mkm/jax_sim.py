@@ -354,10 +354,10 @@ class JaxMechanism:
     def coverage_vector(self, values) -> jnp.ndarray:
         """``{adsorbate: coverage}`` or an array -> array in adsorbate order."""
         if isinstance(values, dict):
-            out = np.zeros(self.na)
+            out = [0.0] * self.na
             for k, v in values.items():
-                out[self.adsorbate_index(k)] = float(v)
-            return jnp.asarray(out)
+                out[self.adsorbate_index(k)] = v
+            return jnp.stack([jnp.asarray(v, dtype=jnp.float64) for v in out]) if out else jnp.zeros(0)
         return jnp.asarray(values, dtype=jnp.float64)
 
     # -- kinetics ---------------------------------------------------------
@@ -815,6 +815,14 @@ def _reactor_settings(reactor) -> dict:
     )
 
 
+def _named_keys(value):
+    """A species-keyed design dict with names for keys (species objects are not
+    sortable pytree keys); anything else unchanged."""
+    if isinstance(value, dict):
+        return {getattr(k, "name", k): v for k, v in value.items()}
+    return value
+
+
 def _check_grid(points, name):
     """Validate a concrete output grid (traced grids are left to the caller)."""
     if isinstance(points, jax.core.Tracer):
@@ -1106,6 +1114,23 @@ class JaxSimulation:
         return self.parameters(self.theta0 if theta is None else theta)
 
     def __call__(self, theta=None, **design):
+        # One compiled program per simulation, owned by it. Run eagerly, every
+        # scan / while_loop / cond inside would be compiled on its own into
+        # JAX's global caches with this mechanism's arrays baked in, and those
+        # programs (each holding memory mappings) outlived the simulation:
+        # about 55 simulations in one process exhausted the kernel's mapping
+        # limit and XLA aborted when it could not start a thread.
+        for name in ("W", "t"):
+            if design.get(name) is not None:
+                _check_grid(design[name], name)
+                design[name] = jnp.atleast_1d(jnp.asarray(design[name], dtype=jnp.float64))
+        design = {k: _named_keys(v) for k, v in design.items()}
+        fn = self._cache.get("call")
+        if fn is None:
+            fn = self._cache["call"] = jax.jit(self._evaluate)
+        return fn(self.theta0 if theta is None else theta, design)
+
+    def _evaluate(self, theta, design):
         lnkf, lnK = self.rate_constants(theta)
         r = self.reactor
         if isinstance(r, DifferentialReactor):

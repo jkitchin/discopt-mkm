@@ -1,5 +1,6 @@
 """The differentiable JAX simulation path (``discopt.mkm.jax_sim``)."""
 
+import os
 import warnings
 
 import jax
@@ -643,3 +644,30 @@ def test_pfr_keeps_advancing_past_a_fast_adsorption():
     assert np.all(slope <= r0 * (1 + 1e-8))
     assert np.all(slope > 0.99 * r0)
     assert np.all(np.diff(slope) < 0)
+
+
+@pytest.mark.skipif(not os.path.exists("/proc/self/maps"), reason="needs /proc (Linux)")
+def test_simulations_release_their_compiled_programs():
+    # found with issue 31: every simulation call left ~1100 memory mappings of
+    # compiled programs in JAX's global caches after the simulation was gone;
+    # ~55 simulations in one process hit the kernel limit (vm.max_map_count)
+    # and XLA aborted the process when it could not start a thread
+    import gc
+
+    def maps():
+        with open("/proc/self/maps") as f:
+            return sum(1 for _ in f)
+
+    m = _toy_lh()
+
+    def run():
+        sim = mk.compile_jax(m, mk.JaxPFR(feed={"A": 0.5, "B2": 0.5}, basis="molar_flow", pressure=1.0))
+        assert np.all(np.isfinite(np.asarray(sim(W=[1e-3, 1.0])["flow"])))
+
+    run()
+    gc.collect()
+    base = maps()
+    for _ in range(5):
+        run()
+    gc.collect()
+    assert maps() - base < 500  # was ~5500 (about 1100 per simulation)
