@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "discopt-mkm"
-version = "0.2.0"
+version = "0.2.1"
 description = "Microkinetic modeling plugin for the discopt modeling language"
 readme = "README.md"
 requires-python = ">=3.12"  # discopt ships cp312-abi3 wheels only
