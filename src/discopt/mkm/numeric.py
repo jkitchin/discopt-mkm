@@ -191,52 +191,127 @@ def steady_state_numeric(
         rops = rates_of_progress(mkm, kf, kr, theta, free, conc)
         return [net_rate(mkm, a, rops) for a in ads]
 
+    def net_gross(x):
+        """Net production of each adsorbate and its one-way flux scale."""
+        theta, free = unpack(x)
+        kf, kr = (kf0, kr0) if ci else rate_constants(mkm, T, theta)
+        fwd = {r: kf[r] * _prod(r.reactants, theta, free, conc) for r in mkm.reactions}
+        rev = {r: kr[r] * _prod(r.products, theta, free, conc) for r in mkm.reactions}
+        net, gross = [], []
+        for a in ads:
+            nu = [(r, r.net_stoich().get(a, 0.0)) for r in mkm.reactions]
+            net.append(sum(c * (fwd[r] - rev[r]) for r, c in nu))
+            gross.append(sum(abs(c) * (abs(fwd[r]) + abs(rev[r])) for r, c in nu))
+        return net, gross
+
     n = len(ads)
     if theta0 is None:
         x0 = np.full(n, 0.5 / max(n, 1))
     else:
         x0 = np.array([float(theta0.get(a, 1e-3)) for a in ads])
-    # a warm start only needs to be approximately right; ignore fsolve's
-    # slow-progress warning on stiff (near-equilibrium) systems.
-    with np.errstate(all="ignore"), warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        x, infodict, ier, msg = fsolve(resid, x0, xtol=xtol, full_output=True)
 
-    # verify the solve instead of trusting a returned iterate. The steady-state
-    # residuals are *net* rates; scale the tolerance by the largest one-way flux
-    # so a genuine near-equilibrium cancellation (net ~ 1e-6 of a ~1e6 flux) is
-    # not flagged, but a non-converged basin is.
-    theta, free = unpack(x)
-    kf, kr = (kf0, kr0) if ci else rate_constants(mkm, T, theta)
-    fluxes = [abs(kf[r] * _prod(r.reactants, theta, free, conc)) for r in mkm.reactions]
-    fluxes += [abs(kr[r] * _prod(r.products, theta, free, conc)) for r in mkm.reactions]
-    scale = max(fluxes + [1e-30])
-    resnorm = float(np.max(np.abs(np.asarray(resid(x), dtype=float)))) if n else 0.0
-    if ier != 1 and resnorm > 1e-6 * scale:
-        raise RuntimeError(
-            f"steady_state_numeric (warm-start helper) did not converge: fsolve "
-            f"ier={ier} ({str(msg).strip()}); residual {resnorm:.3e} vs one-way flux "
-            f"scale {scale:.3e}. Try a different theta0 seed."
-        )
+    def attempt(x0):
+        """fsolve from ``x0``; returns ``(x, failure message or None)``."""
+        # a warm start only needs to be approximately right; ignore fsolve's
+        # slow-progress warning on stiff (near-equilibrium) systems.
+        with np.errstate(all="ignore"), warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            x, infodict, ier, msg = fsolve(resid, x0, xtol=xtol, full_output=True)
 
-    # coverages must be physical, i.e. in [0, 1]: a *meaningfully* out-of-range
-    # coverage means a spurious root. The check is symmetric — a coverage below 0
-    # or above 1 both signal a non-physical basin — and also covers the free-site
-    # coverage, so a root with each adsorbate in [0, 1] but Σθ > 1 (⇒ free < 0) is
-    # rejected too. Tolerance is loose (1e-4) because this is only a warm start for
-    # stiff systems where fsolve returns ~1e-6 noise on genuinely near-0/near-1
-    # coverages (e.g. water-gas shift); a real spurious root is O(0.1) out of
-    # range. Smaller excursions are clamped back into [0, 1].
-    out_of_range = [a.name for a in ads if theta[a] < -1e-4 or theta[a] > 1.0 + 1e-4]
-    out_of_range += [f"free({s.name})" for s in mkm.sites if free[s] < -1e-4]
-    if out_of_range:
-        raise RuntimeError(
-            f"steady_state_numeric (warm-start helper) returned out-of-range coverage(s) "
-            f"{out_of_range} (outside [0, 1]); the seed landed on a non-physical root. "
-            f"Try a different theta0."
-        )
+        # verify the solve instead of trusting a returned iterate. The steady-state
+        # residuals are *net* rates; scale the tolerance by the largest one-way flux
+        # so a genuine near-equilibrium cancellation (net ~ 1e-6 of a ~1e6 flux) is
+        # not flagged, but a non-converged basin is.
+        theta, free = unpack(x)
+        kf, kr = (kf0, kr0) if ci else rate_constants(mkm, T, theta)
+        fluxes = [abs(kf[r] * _prod(r.reactants, theta, free, conc)) for r in mkm.reactions]
+        fluxes += [abs(kr[r] * _prod(r.products, theta, free, conc)) for r in mkm.reactions]
+        scale = max(fluxes + [1e-30])
+        resnorm = float(np.max(np.abs(np.asarray(resid(x), dtype=float)))) if n else 0.0
+        if not np.isfinite(resnorm) or (ier != 1 and resnorm > 1e-6 * scale):
+            return x, (
+                f"steady_state_numeric (warm-start helper) did not converge: fsolve "
+                f"ier={ier} ({str(msg).strip()}); residual {resnorm:.3e} vs one-way flux "
+                f"scale {scale:.3e}. Try a different theta0 seed."
+            )
+
+        # coverages must be physical, i.e. in [0, 1]: a *meaningfully* out-of-range
+        # coverage means a spurious root. The check is symmetric — a coverage below 0
+        # or above 1 both signal a non-physical basin — and also covers the free-site
+        # coverage, so a root with each adsorbate in [0, 1] but Σθ > 1 (⇒ free < 0) is
+        # rejected too. Tolerance is loose (1e-4) because this is only a warm start for
+        # stiff systems where fsolve returns ~1e-6 noise on genuinely near-0/near-1
+        # coverages (e.g. water-gas shift); a real spurious root is O(0.1) out of
+        # range. Smaller excursions are clamped back into [0, 1].
+        out_of_range = [a.name for a in ads if theta[a] < -1e-4 or theta[a] > 1.0 + 1e-4]
+        out_of_range += [f"free({s.name})" for s in mkm.sites if free[s] < -1e-4]
+        if out_of_range:
+            return x, (
+                f"steady_state_numeric (warm-start helper) returned out-of-range coverage(s) "
+                f"{out_of_range} (outside [0, 1]); the seed landed on a non-physical root. "
+                f"Try a different theta0."
+            )
+        return x, None
+
+    x, err = attempt(x0)
+    if err is not None and n:
+        # From a poor seed fsolve can stall, e.g. when one species (a strongly
+        # bound product absent from the gas) nearly saturates the surface.
+        # Follow the physical transient from a bare surface instead, and polish
+        # its end point.
+        x_t = _transient_coverages(net_gross, n)
+        if x_t is not None:
+            x_try, err_t = attempt(x_t)
+            if err_t is None:
+                x, err = x_try, None
+    if err is not None:
+        raise RuntimeError(err)
     x = np.clip(np.asarray(x, dtype=float), 0.0, 1.0)  # clamp tiny excursions into [0, 1]
     return unpack(x)
+
+
+class _Budget(Exception):
+    pass
+
+
+def _transient_coverages(net_gross, n, t_end=1e30, tol=1e-6, max_evals=100_000):
+    """Integrate the coverages from a bare surface toward steady state; ``None`` on failure.
+
+    ``net_gross(theta) -> (net, gross)`` gives each adsorbate's net production
+    and its one-way flux scale. A stiff (LSODA) integration with growing steps
+    reaches the steady state connected to the clean surface, whatever the time
+    scales. It stops once every net rate is below ``tol`` of its one-way flux:
+    near a saturated surface the free-site fraction is a small difference of
+    order-one numbers, and integrating further only chases roundoff.
+    """
+    from scipy.integrate import solve_ivp
+
+    count = [0]
+
+    def rhs(_, x):
+        count[0] += 1
+        if count[0] > max_evals:
+            raise _Budget
+        return np.asarray(net_gross(x)[0], dtype=float)
+
+    def settled(_, x):
+        net, gross = net_gross(x)
+        net, gross = np.abs(np.asarray(net, dtype=float)), np.asarray(gross, dtype=float)
+        return float(np.max(net / (gross + 1e-300))) - tol
+
+    settled.terminal = True
+    settled.direction = -1
+    with np.errstate(all="ignore"), warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        try:
+            sol = solve_ivp(rhs, (0.0, t_end), np.zeros(n), method="LSODA", rtol=1e-8, atol=1e-14,
+                            events=settled)
+        except Exception:  # noqa: BLE001 - a fallback only; the caller reports the original failure
+            return None
+    x = sol.y[:, -1] if sol.y.size else None
+    if x is None or not np.all(np.isfinite(x)):
+        return None
+    return x
 
 
 def species_free_energy(mkm, sp, T, theta=None) -> float:

@@ -405,3 +405,148 @@ def test_molar_flow_cstr():
     F = fsolve(resid, np.asarray(out["flow"]), xtol=1e-12)
     np.testing.assert_allclose(np.asarray(out["flow"]), F, rtol=1e-7, atol=1e-10)
     np.testing.assert_allclose(np.asarray(out["mole_fraction"]).sum(), 1.0)
+
+
+# -- hard surfaces: complete conversion, product poisoning ---------------------
+
+_KB, _H = 8.617333262e-5, 4.135667696e-15
+
+
+def _toy_lh(T=500.0):
+    """A + 1/2 B2 -> AB (Langmuir-Hinshelwood, made-up energetics)."""
+    pre = _KB * T / _H
+    m = mk.Model("toy_LH", T=T, R=_KB)
+    s = m.site("*", density=1.0)
+    A, B2, AB = m.gas("A", H=0.0), m.gas("B2", H=0.0), m.gas("AB", H=-3.0)
+    As, Bs = m.adsorbate("A*", site=s, H=-0.3), m.adsorbate("B*", site=s, H=-0.6)
+    m.step(A + s >> As, A=pre, Ea=0.0)
+    m.step(B2 + 2 * s >> 2 * Bs, A=pre, Ea=0.3)
+    m.step(As + Bs >> AB + 2 * s, A=pre, Ea=0.6)
+    return m
+
+
+def _toy_poison(H_Cs, T=600.0):
+    """A + 1/2 B2 -> C + D, where the product C binds with enthalpy ``H_Cs``."""
+    pre = _KB * T / _H
+    m = mk.Model("toy_poison", T=T, R=_KB)
+    s = m.site("*", density=1.0)
+    A, B2 = m.gas("A", H=0.0), m.gas("B2", H=0.0)
+    C, D = m.gas("C", H=0.1), m.gas("D", H=-0.1)
+    As = m.adsorbate("A*", site=s, H=-0.3)
+    Bs = m.adsorbate("B*", site=s, H=-0.2)
+    Cs = m.adsorbate("C*", site=s, H=H_Cs)
+    m.step(A + s >> As, A=pre, Ea=0.0)
+    m.step(B2 + 2 * s >> 2 * Bs, A=pre, Ea=0.1)
+    m.step(As + Bs >> Cs + D + s, A=pre, Ea=0.6)
+    m.step(C + s >> Cs, A=pre, Ea=0.0)
+    return m
+
+
+def _poison_reference(m, p):
+    """Steady coverages of :func:`_toy_poison`, independent of the package solvers.
+
+    Integrate the surface ODEs from a bare surface (to t = 1, past every time
+    scale here; integrating much longer only chases roundoff on the nearly
+    saturated surface), then polish the root in log coverages.
+    """
+    from scipy.optimize import root
+
+    kf, kr = numeric.rate_constants(m, m.T)
+    (k1, k_1), (k2, k_2), (k3, k_3), (k4, k_4) = [(kf[r], kr[r]) for r in m.reactions]
+    pA, pB, pC, pD = p
+
+    def rates(a, b, c, z):
+        r1 = k1 * pA * z - k_1 * a
+        r2 = k2 * pB * z * z - k_2 * b * b
+        r3 = k3 * a * b - k_3 * c * pD * z
+        r4 = k4 * pC * z - k_4 * c
+        return np.array([r1 - r3, 2 * r2 - r3, r3 + r4]), np.array([r1, r2, r3, r4])
+
+    def f(_, th):
+        return rates(*th, 1 - sum(th))[0]
+
+    th = solve_ivp(f, (0, 1.0), [0, 0, 0], method="LSODA", rtol=1e-8, atol=1e-14).y[:, -1]
+
+    def g(lz):
+        a, b, c, z = np.exp(lz)
+        net, _ = rates(a, b, c, z)
+        return np.append(net / np.array([k1 * pA * z + k_1 * a, k2 * pB * z * z + k_2 * b * b,
+                                         k3 * a * b + k_4 * c]), 1 - a - b - c - z)
+
+    sol = root(g, np.log(np.append(th, 1 - th.sum())), method="hybr", options={"xtol": 1e-14})
+    return np.exp(sol.x[:3])
+
+
+@pytest.mark.parametrize("substeps", [2, 8])
+def test_pfr_stays_finite_past_complete_conversion(substeps):
+    # issue 23: the limiting reactant runs out; the outlet must stay at its
+    # exact limit (no NaN) for any longer bed, whatever the step count
+    m = _toy_lh()
+    sim = mk.compile_jax(m, mk.JaxPFR(feed={"A": 0.5, "B2": 0.5}, basis="molar_flow", pressure=1.0,
+                                       cat_density=1.0), parameters=["Ea_2"], substeps=substeps)
+    W = np.geomspace(1e-6, 1e4, 11)
+    y = np.asarray(sim(W=W)["mole_fraction"])
+    assert np.all(np.isfinite(y))
+    tail = W >= 1e-2
+    np.testing.assert_allclose(y[tail], np.tile([0.0, 1 / 3, 2 / 3], (tail.sum(), 1)), atol=1e-12)
+    # before the front the outlet is resolved (independent SciPy values, see issue 23)
+    np.testing.assert_allclose(y[0], [0.472035566, 0.490678522, 0.0372859117], rtol=1e-8)
+    J = np.asarray(jax.jacfwd(sim.predictor("mole_fraction:AB", W=W))(sim.theta0))
+    assert np.all(np.isfinite(J))
+    assert np.max(np.abs(J[tail])) < 1e-8  # the limit does not depend on the barrier
+
+
+@pytest.mark.parametrize("H_Cs", [-1.0, -1.5])
+def test_steady_state_with_a_poisoning_product(H_Cs):
+    # issue 24: a strongly bound product absent from the gas covers ~all sites
+    m = _toy_poison(H_Cs)
+    p = {"A": 0.5, "B2": 0.5, "C": 0.0, "D": 0.0}
+    ref = _poison_reference(m, list(p.values()))
+    sim = mk.compile_jax(m, mk.DifferentialReactor(p), parameters=["Ea_2", "lnA_3"])
+    out = sim()
+    np.testing.assert_allclose(np.asarray(out["coverage"]), ref, rtol=1e-8)
+    kf, _ = numeric.rate_constants(m, m.T)
+    rD = kf[m.reactions[2]] * ref[0] * ref[1]
+    assert float(out["production"][3]) == pytest.approx(rD, rel=1e-8)
+    f = sim.predictor(["production:D", "coverage:C*"])
+    _assert_jac(np.asarray(jax.jacfwd(f)(sim.theta0)), _fd(f, sim.theta0), rtol=1e-6)
+
+
+def test_pfr_with_a_poisoning_product():
+    # issue 24 in the reactor: the inlet surface solve must not fail, with or
+    # without a trace of products in the feed
+    m = _toy_poison(-1.5)
+    W = [1e-4, 1e-2, 1.0]
+    for eps in (0.0, 1e-4):
+        sim = mk.compile_jax(m, mk.JaxPFR(feed={"A": 0.5, "B2": 0.5, "C": eps, "D": eps},
+                                           basis="molar_flow", pressure=1.0, cat_density=1.0))
+        F = np.asarray(sim(W=W)["flow"])
+        assert np.all(np.isfinite(F))
+        np.testing.assert_allclose(F[:, 2], F[:, 3], rtol=1e-8)  # C and D made 1:1
+        np.testing.assert_allclose(F[:, 0] + F[:, 2], 0.5 + eps, rtol=1e-10)  # A atoms
+        assert np.all(np.diff(F[:, 3]) > 0)
+    # no products fed: independent SciPy reference (pseudo-steady surface)
+    y = np.asarray(mk.compile_jax(m, mk.JaxPFR(feed={"A": 0.5, "B2": 0.5}, basis="molar_flow", pressure=1.0,
+                                                cat_density=1.0), substeps=64)(W=W)["mole_fraction"])
+    np.testing.assert_allclose(y[:, 2], [5.91749e-07, 2.76878e-06, 1.28564e-05], rtol=5e-4)
+
+
+def test_numeric_steady_state_with_a_poisoning_product():
+    # the NumPy warm-start helper hit the same failure (issue 24); it now falls
+    # back to integrating the surface from a bare start
+    m = _toy_poison(-1.5)
+    p = {m._by_name[k]: v for k, v in {"A": 0.5, "B2": 0.5, "C": 0.0, "D": 0.0}.items()}
+    ref = _poison_reference(m, list(p.values()))
+    th, free = numeric.steady_state_numeric(m, p, m.T, theta0={a: 1e-3 for a in m.adsorbates})
+    np.testing.assert_allclose([th[a] for a in m.adsorbates], ref, rtol=1e-5)
+    assert free[m.sites[0]] == pytest.approx(1.0 - sum(ref), rel=1e-4)
+
+
+@pytest.mark.slow
+def test_log_nlp_with_a_poisoning_product():
+    m = _toy_poison(-1.5)
+    p = {m._by_name[k]: v for k, v in {"A": 0.5, "B2": 0.5, "C": 0.0, "D": 0.0}.items()}
+    ref = _poison_reference(m, list(p.values()))
+    th0, _ = numeric.steady_state_numeric(m, p, m.T, theta0={a: 1e-3 for a in m.adsorbates})
+    sol = mk.solve_steady_state(m, mk.DifferentialReactor(p), coordinates="log", theta0=th0)
+    np.testing.assert_allclose([sol.coverage(a) for a in m.adsorbates], ref, rtol=1e-8)

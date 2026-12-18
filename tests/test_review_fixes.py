@@ -196,12 +196,17 @@ def test_fit_equilibrated_step_raises():
 # --- M5: the numeric warm-start helper reports a spurious (negative) root -----
 def test_numeric_warm_start_rejects_spurious_negative_root():
     # From a bad seed CO oxidation's fsolve converges (ier=1) to a non-physical
-    # root with O* < 0; the helper must raise rather than return it silently.
+    # root with O* < 0; the helper must not return it. It rejects that root and
+    # recovers the physical one from a bare-surface transient.
     m, _ = co_oxidation(500.0)
     CO, O2 = m._by_name["CO"], m._by_name["O2"]
-    with pytest.raises(RuntimeError):
-        numeric.steady_state_numeric(m, {CO: 1.0, O2: 0.5}, m.T,
-                                     theta0={a: 0.1 for a in m.adsorbates})
+    p = {CO: 1.0, O2: 0.5}
+    th, free = numeric.steady_state_numeric(m, p, m.T, theta0={a: 0.1 for a in m.adsorbates})
+    good, _ = numeric.steady_state_numeric(m, p, m.T, theta0={a: 0.3 for a in m.adsorbates})
+    for a in m.adsorbates:
+        assert 0.0 <= th[a] <= 1.0
+        assert th[a] == pytest.approx(good[a], rel=1e-6, abs=1e-12)
+    assert all(0.0 <= f <= 1.0 for f in free.values())
 
 
 # --- M1: re-solving a model must not invalidate an earlier solution ----------

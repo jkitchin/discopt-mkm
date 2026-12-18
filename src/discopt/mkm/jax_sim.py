@@ -36,7 +36,10 @@ Every nonlinear solve is a damped Newton iteration (with pseudo-transient
 continuation for the steady states) inside ``lax.while_loop``, wrapped in a
 ``jax.custom_jvp`` whose tangent is the implicit-function derivative
 ``dx/dp = -(dF/dx)^-1 dF/dp``. Surface coverages are solved in log coordinates,
-so they stay positive and tiny coverages are resolved. Reactors that evolve
+so they stay positive and tiny coverages are resolved. If the steady-state
+solve fails from its start (e.g. a strongly bound product nearly saturates the
+surface), it is restarted from the end of an implicit-Euler transient from a
+bare surface. Reactors that evolve
 (PFR along catalyst mass, batch in time) are integrated with the 3-stage
 Radau IIA method (order 5, L-stable, stiffly accurate) on a fixed mesh, the
 surface treated as an index-1 DAE. Each step is warm-started from the previous
@@ -88,6 +91,10 @@ _ZMIN = -700.0  # log-coverage floor (exp(-700) ~ 1e-304)
 # absolute tolerance of an integration step, relative to the total feed (gas
 # rows) or to a full monolayer (coverage rows)
 _ATOL = 1e-10
+# a failed integration step is redone adaptively: _ATTEMPTS tries, from a step
+# _SPLIT times smaller, shrinking by _SPLIT on failure (see _DAE.integrate)
+_SPLIT = 16
+_ATTEMPTS = 64
 
 
 # ---------------------------------------------------------------------------
@@ -170,22 +177,35 @@ def _iterate(fun, x0, args, opts: _SolveOpts):
     return x, nr
 
 
-@functools.partial(jax.custom_jvp, nondiff_argnums=(0, 3))
-def _root(fun, x0, args, opts: _SolveOpts):
+@functools.partial(jax.custom_jvp, nondiff_argnums=(0, 3, 4))
+def _root(fun, x0, args, opts: _SolveOpts, restart=None):
     """Solve ``fun(x, args) = 0`` from ``x0``; NaN where it fails to converge.
 
     Differentiable in ``args`` by the implicit-function theorem (the guess
-    ``x0`` carries no derivative).
+    ``x0`` carries no derivative). ``restart(args) -> x`` (optional) gives a
+    second starting point, tried only when the solve from ``x0`` fails.
     """
-    x, nr = _iterate(fun, jax.lax.stop_gradient(x0), args, opts)
+    x0 = jax.lax.stop_gradient(x0)
+    if restart is None:
+        x, nr = _iterate(fun, x0, args, opts)
+    else:
+        # two tries through one traced solve: from x0, then (only if that
+        # failed) from restart(args)
+        def attempt(c, k):
+            x, nr = c
+            failed = ~(nr < opts.accept)
+            start = jax.lax.cond(failed & (k > 0), lambda: restart(args), lambda: x0)
+            return jax.lax.cond(failed, lambda: _iterate(fun, start, args, opts), lambda: (x, nr)), None
+
+        (x, nr), _ = jax.lax.scan(attempt, (x0, jnp.asarray(jnp.inf)), jnp.arange(2))
     return jnp.where(nr < opts.accept, x, jnp.nan)
 
 
 @_root.defjvp
-def _root_jvp(fun, opts, primals, tangents):
+def _root_jvp(fun, opts, restart, primals, tangents):
     x0, args = primals
     _, dargs = tangents
-    x = _root(fun, x0, args, opts)
+    x = _root(fun, x0, args, opts, restart)
     J = jax.jacfwd(lambda xx: fun(xx, args))(x)
     _, dF = jax.jvp(lambda a: fun(x, a), (args,), (dargs,))
     return x, -jnp.linalg.solve(J, dF)
@@ -417,7 +437,53 @@ class JaxMechanism:
         return jnp.log(jnp.concatenate([theta, free]))
 
     def _steady_state_z(self, lnkf, lnK, gas, z0, max_iter=300):
-        return _root(_ss_fun(self), z0, (lnkf, lnK, gas), self._ss_opts(max_iter))
+        return _root(_ss_fun(self), z0, (lnkf, lnK, gas), self._ss_opts(max_iter),
+                     _ss_restart(self, max_iter))
+
+    def _transient_start(self, lnkf, lnK, gas, max_steps: int = 300):
+        """Log coverages reached by integrating the surface from a bare start.
+
+        The fallback start of the steady-state solve. From a uniform guess,
+        Newton (even with pseudo-transient continuation on the normalized
+        residual) can stall when the steady surface is nearly saturated by one
+        species, e.g. a product that binds strongly and is absent from the gas.
+        Following the physical transient instead, by implicit (backward) Euler
+        steps of growing size from a nearly bare surface, reaches the steady
+        state connected to the clean surface. It stops once the steady residual
+        is small (or after ``max_steps`` steps); Newton then converges from
+        there.
+        """
+        na, ns = self.na, self.ns
+        n = na + ns
+        args = (lnkf, lnK, gas)
+        opts = _SolveOpts(mask=tuple([0.0] * n), lo=tuple([_ZMIN] * n), hi=tuple([0.0] * n),
+                          max_iter=40, tol=1e-12, accept=1e-9, polish=1, grow=1e3)
+        fun = _be_fun(self)
+        theta = jnp.full(na, 1e-12)
+        z = jnp.log(jnp.concatenate([theta, jnp.clip(self.free_sites(theta), 1e-300, 1.0)]))
+        _, gross = self._surface_fluxes(z, lnkf, lnK, gas)
+        dt = 1e-3 / (jnp.max(gross, initial=0.0) + 1e-300)
+
+        def steady_res(z):
+            return _norm(self._surface_residual(z, lnkf, lnK, gas))
+
+        def cond(s):
+            _, _, k, res = s
+            return (k < max_steps) & (res > 1e-6)
+
+        def body(s):
+            z, dt, k, res = s
+            th_old = jnp.exp(z[:na])
+            _, gross = self._surface_fluxes(z, lnkf, lnK, gas)
+            scale = th_old + dt * gross + 1e-300
+            zt, nr = _iterate(fun, z, (args, th_old, dt, scale), opts)
+            ok = nr < opts.accept
+            z = jnp.where(ok, zt, z)
+            dt = jnp.where(ok, dt * 4.0, dt * 0.25)
+            return z, dt, k + 1, jnp.where(ok, steady_res(z), res)
+
+        z, _, _, _ = jax.lax.while_loop(cond, body, (z, dt, 0, steady_res(z)))
+        return z
 
     def steady_state(self, lnkf, activities, guess=None, lnK=None, max_iter: int = 300):
         """Adsorbate coverages at the surface pseudo-steady state (shape ``(na,)``).
@@ -452,6 +518,33 @@ def _ss_fun(mech: JaxMechanism):
             return mech._surface_residual(z, lnkf, lnK, gas)
         return f
     return _cached(mech, "steady_state", make)
+
+
+def _ss_restart(mech: JaxMechanism, max_steps: int):
+    """Fallback start of the steady-state solve (see :meth:`JaxMechanism._transient_start`)."""
+    def make():
+        def restart(args):
+            lnkf, lnK, gas = args
+            return mech._transient_start(lnkf, lnK, gas, max_steps)
+        return restart
+    return _cached(mech, ("steady_state_restart", max_steps), make)
+
+
+def _be_fun(mech: JaxMechanism):
+    """Residual of one implicit Euler step of the surface in log coverages.
+
+    Adsorbate rows ``(theta - theta_old - dt * net) / scale`` with ``scale``
+    fixed at the step start; site rows are the site balances.
+    """
+    def make():
+        def f(z, a):
+            (lnkf, lnK, gas), th_old, dt, scale = a
+            na = mech.na
+            net, _ = mech._surface_fluxes(z, lnkf, lnK, gas)
+            th = jnp.exp(z[:na])
+            return jnp.concatenate([(th - th_old - dt * net) / scale, 1.0 - mech._B @ jnp.exp(z)])
+        return f
+    return _cached(mech, "backward_euler", make)
 
 
 def compile_mechanism(model: MicrokineticModel, T: float | None = None) -> JaxMechanism:
@@ -711,20 +804,37 @@ class _DAE:
         def radau(x, h):
             return _root(fun, jnp.tile(x, 3), (p, x, h, ref), opts)[-self.n :]
 
-        def substeps16(x, h):
-            def sub(xx, hh):
-                y = radau(xx, hh)
-                return jnp.where(self.physical(y, ref), y, jnp.nan), None
-            return jax.lax.scan(sub, x, jnp.full((16,), h / 16))[0]
-
         # A step whose Newton solve fails, or lands on a non-physical root of the
-        # stage equations (possible for a large step from a far-from-steady
-        # start), is redone as 16 smaller steps; NaN if that fails too.
-        # ``lax.cond`` keeps this reverse-differentiable and runs the fallback
-        # only when needed.
+        # stage equations (a large step from a far-from-steady start, or across
+        # a sharp front such as a reactant running out), is redone adaptively:
+        # up to ``_ATTEMPTS`` tries, starting at ``h / _SPLIT``, each try
+        # shrinking the step by ``_SPLIT`` on failure and doubling it on success;
+        # NaN if the interval is not covered. A fixed-length ``lax.scan`` (with a
+        # ``lax.cond`` that skips the tries left once done) keeps this
+        # reverse-differentiable and traces the Radau solve only once; the
+        # outer ``lax.cond`` runs it only where it is needed.
+        def adaptive(x, H):
+            tiny = 1e-12 * jnp.abs(H)
+
+            def attempt(c, _):
+                xx, done, hc = c
+
+                def go():
+                    h = jnp.minimum(hc, H - done)
+                    y = radau(xx, h)
+                    ok = self.physical(y, ref)
+                    return (jnp.where(ok, y, xx), jnp.where(ok, done + h, done),
+                            jnp.where(ok, 2.0 * hc, hc / _SPLIT))
+
+                return jax.lax.cond(H - done > tiny, go, lambda: (xx, done, hc)), None
+
+            (xx, done, _), _ = jax.lax.scan(attempt, (x, jnp.zeros_like(H), H / _SPLIT), None,
+                                            length=_ATTEMPTS)
+            return jnp.where(H - done > tiny, jnp.nan, xx)
+
         def step(x, h):
             y = radau(x, h)
-            return jax.lax.cond(self.physical(y, ref), lambda: y, lambda: substeps16(x, h))
+            return jax.lax.cond(self.physical(y, ref), lambda: y, lambda: adaptive(x, h))
 
         def one(x, h):
             return step(x, h), None
@@ -758,7 +868,15 @@ class _PFRSystem(_DAE):
         self.coef = settings["cat_density"] if self.molar else settings["cat_density"] / settings["velocity"]
 
     def activities(self, y, p):
+        """Gas activities, with amounts clamped at 0.
+
+        Past complete conversion a reactant's amount sits at 0 up to the
+        integration tolerance, and may be a roundoff below it; a negative
+        activity has no surface root (its adsorption runs backwards at any
+        coverage), so it is clamped.
+        """
         _, _, P, inert = p
+        y = jnp.maximum(y, 0.0)
         if self.molar:
             tot = jnp.sum(y) + inert
             return P * y / tot
@@ -780,10 +898,12 @@ class _PFRSystem(_DAE):
         return m._surface_scale(x[m.ng :], lnkf, lnK, self.activities(x[: m.ng], p))
 
     def physical(self, x, ref):
-        """Finite, and gas amounts not negative beyond tolerance (coverages are
-        bounded by the log coordinates)."""
+        """Finite, and gas amounts not negative beyond the step tolerance
+        (coverages are bounded by the log coordinates). A step that overshoots
+        a reactant's complete conversion is split: past that point its activity
+        is clamped at 0, so an overshoot would otherwise persist downstream."""
         y = x[: self.mech.ng]
-        return jnp.all(jnp.isfinite(x)) & jnp.all(y > -1e3 * ref)
+        return jnp.all(jnp.isfinite(x)) & jnp.all(y > -ref)
 
     def g(self, x, p, scale):
         m = self.mech
