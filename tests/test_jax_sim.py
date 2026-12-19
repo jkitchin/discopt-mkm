@@ -578,6 +578,68 @@ def test_pfr_warns_when_a_step_cannot_be_resolved(monkeypatch):
     assert np.all(np.isnan(y[1]))
 
 
+def _toy_two_site(ea6, ea7, T=750.0):
+    # issue 37: two sites; D*s -> E*s (step 5) slow and E*s -> O*s (step 6)
+    # fast hold E*s/O*s in a fast equilibrium whose total a slow mode sets
+    pre = _KB * T / _H
+    m = mk.Model("toy_two_site", T=T, R=_KB)
+    sh, ss = m.site("*h", density=0.5), m.site("*s", density=0.5)
+    A, X2, C, D = m.gas("A", H=0.0), m.gas("X2", H=0.0), m.gas("C", H=0.45, S=4e-4), m.gas("D", H=0.0)
+    As, Xh = m.adsorbate("A*s", site=ss, H=-0.30, S=-2.2e-3), m.adsorbate("X*h", site=sh, H=-0.55, S=-7e-4)
+    Cs, Ds = m.adsorbate("C*s", site=ss, H=-1.00, S=-1.6e-3), m.adsorbate("D*s", site=ss, H=-0.45, S=-2.0e-3)
+    Es, Os = m.adsorbate("E*s", site=ss, H=-0.35, S=-1.3e-3), m.adsorbate("O*s", site=ss, H=0.35, S=-6e-4)
+    for st, ea in ((A + ss >> As, 0.0), (X2 + 2 * sh >> 2 * Xh, 0.0), (C + ss >> Cs, 0.0),
+                   (D + ss >> Ds, 0.0), (As + ss >> Cs + Os, 0.95),
+                   (Ds + sh >> Es + Xh, ea6), (Es + sh >> Os + Xh, ea7)):
+        m.step(st, A=pre, Ea=ea)
+    return m
+
+
+_TWO_SITE_P = {"A": 4.5, "X2": 4.5, "C": 0.5, "D": 0.5}
+# SciPy LSODA from a bare surface to t = 1e8 (rtol 1e-12, atol 1e-22)
+_TWO_SITE_REF = [3.10049434e-09, 7.57469532e-01, 1.87414831e-01, 3.57354872e-08,
+                 9.01655979e-05, 2.83456467e-06]
+
+
+@pytest.mark.parametrize("guess", [None, {"X*h": 0.8}, {"X*h": 0.8, "E*s": 0.5},
+                                   {"X*h": 0.8, "D*s": 0.5}])
+def test_steady_state_with_a_slow_then_fast_step(guess):
+    # issue 37: from the default start the solve stalled (NaN) although a
+    # steady state exists, and from other starts the small coverages E*s, O*s
+    # (set by a slow mode under a fast equilibrium) were off by ~1%
+    sim = mk.compile_jax(_toy_two_site(1.33, 0.51), mk.DifferentialReactor(pressures=_TWO_SITE_P),
+                         parameters=["Ea_5", "Ea_6"], guess=guess)
+    cov = np.asarray(sim()["coverage"])
+    np.testing.assert_allclose(cov, _TWO_SITE_REF, rtol=1e-7)
+    J = np.asarray(jax.jacfwd(sim.predictor("coverage:E*s"))(sim.theta0))
+    assert np.all(np.isfinite(J))
+
+
+def test_pfr_with_a_slow_then_fast_step():
+    # issue 37: the inlet steady state failed, and every step then spent the
+    # full adaptive budget on a NaN state
+    F = 1e-6
+    sim = mk.compile_jax(_toy_two_site(1.33, 0.51),
+                         mk.JaxPFR(feed={"A": 0.5 * F, "X2": 0.5 * F, "C": 0.0, "D": 0.0},
+                                   basis="molar_flow", pressure=10.0, cat_density=1e18 / 6.022e23))
+    out = sim(W=[0.5, 1.0, 2.0])
+    assert np.all(np.isfinite(np.asarray(out["mole_fraction"])))
+    assert np.all(np.isfinite(np.asarray(out["coverage"])))
+
+
+def test_pfr_skips_steps_from_a_failed_inlet_state(monkeypatch):
+    # issue 37: a NaN inlet steady state gives NaN outputs at once, without
+    # running the adaptive steps (which would warn that a step was unresolved)
+    monkeypatch.setattr(js.JaxMechanism, "_steady_state_z",
+                        lambda self, *a, **k: jnp.full(self.na + self.ns, jnp.nan))
+    sim = _steep_front_sim(8)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        y = np.asarray(sim(W=[0.25, 0.5])["mole_fraction"])
+        jax.effects_barrier()
+    assert np.all(np.isnan(y))
+
+
 @pytest.mark.parametrize("H_Cs", [-1.0, -1.5])
 def test_steady_state_with_a_poisoning_product(H_Cs):
     # issue 24: a strongly bound product absent from the gas covers ~all sites

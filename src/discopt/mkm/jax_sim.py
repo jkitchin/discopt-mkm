@@ -70,6 +70,7 @@ from collections.abc import Callable
 
 import jax
 import jax.numpy as jnp
+import jax.scipy.linalg
 import numpy as np
 
 from discopt.mkm import numeric
@@ -130,6 +131,9 @@ class _SolveOpts:
     dt0: float = 1.0
     polish: int = 3
     grow: float = 2.0  # accept a step whose residual grows by at most this factor
+    # polish by damped Newton under the natural monotonicity test (see
+    # _polish_natural) rather than plain Newton steps kept while they help
+    natural: bool = False
 
 
 def _norm(r):
@@ -176,6 +180,9 @@ def _iterate(fun, x0, args, opts: _SolveOpts):
     s0 = (x0, r0, _norm(r0), jnp.asarray(opts.dt0), jnp.asarray(1.0), 0)
     x, _, nr, _, _, _ = jax.lax.while_loop(cond, body, s0)
 
+    if opts.natural:
+        return _polish_natural(F, x, nr, opts, lo, hi)
+
     # polish: plain Newton steps, kept only while they reduce the residual. A
     # residual normalized by one-way fluxes must reach roundoff, not just
     # ``tol``: a near-equilibrium net rate can be 1e-12 of the fluxes.
@@ -188,6 +195,66 @@ def _iterate(fun, x0, args, opts: _SolveOpts):
         return (jnp.where(better, xt, x), jnp.where(better, nt, nr)), None
 
     (x, nr), _ = jax.lax.scan(polish, (x, nr), None, length=opts.polish)
+    return x, nr
+
+
+def _polish_natural(F, x, nr, opts: _SolveOpts, lo, hi):
+    """Up to ``opts.polish`` damped Newton steps from ``x``; the best iterate.
+
+    A residual normalized by one-way fluxes must reach roundoff, not just
+    ``tol``: a near-equilibrium net rate can be 1e-12 of the fluxes, and a
+    slow mode held by a fast, nearly equilibrated step (issue 37) shows up
+    in the residual only ~1e-7 of the fast flux, so a loosely converged
+    state can carry a large relative error in small coverages. The rows are
+    normalized by fluxes that saturate, so the residual's max-norm is a poor
+    merit function for Newton: it rejects good steps there. A step is kept
+    instead by the natural monotonicity test (Deuflhard), which is invariant
+    to how the rows are scaled: the next Newton correction, computed with
+    the current Jacobian, must shrink. The iterate with the smallest residual
+    is returned, so polishing never makes a solve worse.
+    """
+    tiny = 1e-14
+
+    def cond(s):
+        _, _, _, k, go = s
+        return go & (k < opts.polish)
+
+    def body(s):
+        x, bx, bn, k, _ = s
+        lu = jax.scipy.linalg.lu_factor(jax.jacfwd(F)(x))
+        dx = -jax.scipy.linalg.lu_solve(lu, F(x))
+        ndx = jnp.max(jnp.abs(dx))
+        ok_dx = jnp.isfinite(ndx)
+        lam0 = jnp.minimum(1.0, opts.max_step / jnp.maximum(ndx, 1e-300))
+
+        def trial(lam):
+            xt = jnp.clip(x + lam * dx, lo, hi)
+            dbar = -jax.scipy.linalg.lu_solve(lu, F(xt))
+            nb = jnp.max(jnp.abs(dbar))
+            return xt, jnp.isfinite(nb) & (nb <= (1.0 - 0.25 * lam) * ndx)
+
+        def ls_cond(c):
+            lam, _, ok = c
+            return ~ok & (lam > 1e-9)
+
+        def ls_body(c):
+            lam, _, _ = c
+            lam = 0.5 * lam
+            xt, ok = trial(lam)
+            return lam, xt, ok
+
+        xt0, ok0 = trial(lam0)
+        _, xt, ok = jax.lax.while_loop(ls_cond, ls_body, (lam0, xt0, ok0))
+        ok = ok & ok_dx & jnp.all(jnp.isfinite(xt))
+        x = jnp.where(ok, xt, x)
+        nt = _norm(F(x))
+        better = ok & (nt < bn)
+        bx = jnp.where(better, x, bx)
+        bn = jnp.where(better, nt, bn)
+        go = ok & (ndx > tiny * (1.0 + jnp.max(jnp.abs(jnp.where(jnp.isfinite(x), x, 0.0)))))
+        return x, bx, bn, k + 1, go
+
+    _, x, nr, _, _ = jax.lax.while_loop(cond, body, (x, x, nr, 0, jnp.all(jnp.isfinite(x))))
     return x, nr
 
 
@@ -501,6 +568,8 @@ class JaxMechanism:
             lo=tuple([_ZMIN] * n),
             hi=tuple([0.0] * n),
             max_iter=max_iter,
+            polish=min(30, max_iter),  # damped Newton after continuation (issue 37)
+            natural=True,
         )
 
     def default_guess(self):
@@ -938,10 +1007,19 @@ class _DAE:
 
         def step(c, h):
             x, hs = c
-            y = radau(x, h)
-            h0 = jax.lax.stop_gradient(jnp.minimum(hs, h / _SPLIT))
-            return jax.lax.cond(self.physical(y, p, ref), lambda: (y, jnp.asarray(jnp.inf)),
-                                lambda: adaptive(x, h, h0))
+
+            def advance():
+                y = radau(x, h)
+                h0 = jax.lax.stop_gradient(jnp.minimum(hs, h / _SPLIT))
+                return jax.lax.cond(self.physical(y, p, ref), lambda: (y, jnp.asarray(jnp.inf)),
+                                    lambda: adaptive(x, h, h0))
+
+            # a state that is already NaN anywhere (a failed inlet steady
+            # state, or an interval left unresolved) becomes NaN everywhere:
+            # skip the step instead of spending the adaptive budget on it
+            # (issue 37)
+            return jax.lax.cond(jnp.all(jnp.isfinite(x)), advance,
+                                lambda: (jnp.full_like(x, jnp.nan), hs))
 
         def one(c, h):
             return step(c, h), None
